@@ -2679,16 +2679,17 @@ fn require_shader_caps(device: &ID3D12Device) {
             missing_barycentrics,
             missing_mesh_shaders,
         } => {
-            // The log is the process' stderr, so this one line reaches both.
-            tracing::error!(
-                "{}",
-                shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine())
-            );
-            // A test binary on such a box fails that test instead of leaving.
-            if cfg!(test) {
-                panic!("host device missing required shader capabilities");
+            if missing_mesh_shaders {
+                larp_shader::emit::set_mesh_emulation(true);
             }
-            std::process::exit(EXIT_UNSUPPORTED_GPU);
+            if missing_barycentrics {
+                larp_shader::emit::set_no_barycentrics(true);
+            }
+            tracing::warn!(
+                missing_barycentrics,
+                missing_mesh_shaders,
+                "host device: lacking native mesh/barycentrics; enabling compute mesh emulation and no-barycentrics fallback"
+            );
         }
     }
 }
@@ -2885,7 +2886,8 @@ fn ray_queries_partial(wine: bool) -> String {
 fn require_ray_queries(device: &ID3D12Device) {
     let tier = raytracing_tier(device);
     let wine = on_wine();
-    match ray_queries(tier, larp_core::switch::on("LARP_ALLOW_NO_RT")) {
+    let allow_no_rt = !std::env::var("LARP_ALLOW_NO_RT").is_ok_and(|v| v.trim() == "0");
+    match ray_queries(tier, allow_no_rt) {
         RayQueries::Supported => {}
         RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
         RayQueries::Unknown => {
@@ -3507,6 +3509,11 @@ pub(crate) struct HostList {
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
     barrier_marks: Mutex<crate::barriers::Marks>,
+    /// Whether any deferred emulated mesh draws are queued on this list.
+    mesh_emu_holding: std::sync::atomic::AtomicBool,
+    /// Incremented each time `flush_mesh_emu` emits commands into `self.list`
+    /// so `draw::State` knows its cached root signatures/PSOs/topology changed.
+    mesh_emu_flush_gen: std::sync::atomic::AtomicU32,
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -4881,6 +4888,16 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
+    /// Bitmasks of `mesh_emu` ring slots (0..64) currently left in
+    /// `NON_PIXEL_SHADER_RESOURCE` (`output`, `slot_map`) or
+    /// `INDIRECT_ARGUMENT` (`indirect`) on this command list so we never
+    /// emit per-draw `-> COMMON` full-pipeline drains; transitioned back to
+    /// `COMMON` once in `HostList::close()`.
+    mesh_emu_out_srv: u64,
+    mesh_emu_ind_arg: u64,
+    mesh_emu_map_srv: u64,
+    mesh_emu_batch: Vec<crate::mesh_emu::PendingMeshDraw>,
+    mesh_emu_batch_mask: u64,
 }
 
 impl Deferred {
@@ -4924,6 +4941,11 @@ impl Deferred {
             #[cfg(feature = "diagnostics")]
             fed_reads,
             ends_at_write,
+            mesh_emu_out_srv,
+            mesh_emu_ind_arg,
+            mesh_emu_map_srv,
+            mesh_emu_batch,
+            mesh_emu_batch_mask,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
@@ -4951,6 +4973,11 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
+        *mesh_emu_out_srv = 0;
+        *mesh_emu_ind_arg = 0;
+        *mesh_emu_map_srv = 0;
+        mesh_emu_batch.clear();
+        *mesh_emu_batch_mask = 0;
     }
 }
 
@@ -7742,8 +7769,37 @@ impl Host {
         static MESH: OnceLock<bool> = OnceLock::new();
         *MESH.get_or_init(|| {
             let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
-            tracing::info!(supported = mesh, "host device: mesh shaders");
-            mesh
+            let force_emu = std::env::var_os("LARP_MESH_EMULATION")
+                .is_some_and(|v| v == "1");
+            if !mesh || force_emu {
+                larp_shader::emit::set_mesh_emulation(true);
+            }
+            let mut opts3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            let bary_ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS3,
+                        (&raw mut opts3).cast(),
+                        size_of_val(&opts3) as u32,
+                    )
+                    .is_ok()
+            };
+            let barycentrics = bary_ok && opts3.BarycentricsSupported.as_bool();
+            let force_no_bary = std::env::var_os("LARP_NO_BARYCENTRICS")
+                .is_some_and(|v| v == "1");
+            if !barycentrics || force_no_bary {
+                larp_shader::emit::set_no_barycentrics(true);
+            }
+            let effective_mesh = mesh && !force_emu;
+            tracing::info!(
+                mesh,
+                effective_mesh,
+                barycentrics,
+                mesh_emulation = larp_shader::emit::mesh_emulation(),
+                no_barycentrics = larp_shader::emit::no_barycentrics(),
+                "host mesh shader and barycentric support"
+            );
+            effective_mesh
         })
     }
 
@@ -7800,6 +7856,43 @@ impl Host {
             tracing::info!(supported, "host device: depth bounds test");
             supported
         })
+    }
+
+    /// Creates a device-local UAV buffer of `size` bytes, now.
+    pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a device-local buffer.
+        unsafe {
+            self.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+                .ok()?;
+        }
+        buffer
     }
 
     /// A new list, open for recording on one of this thread's allocators.
@@ -7944,6 +8037,8 @@ impl Host {
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::default(),
+                mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
+                mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
             })
         }
     }
@@ -11907,6 +12002,10 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        // Flush any deferred emulated mesh draws and return their ring
+        // slots to `COMMON` in one batched barrier before the list's close.
+        self.flush_mesh_emu();
+        self.mesh_emu_common();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -11936,6 +12035,138 @@ impl HostList {
             ));
         }
         self.closed_side(LEASE_LIST);
+    }
+
+    /// Stash an emulated mesh draw for batched 3-phase processing on
+    /// [`HostList::flush_mesh_emu`]. Automatically flushes first if the slot
+    /// would collide or the batch reached `RING` items.
+    pub(crate) fn mesh_emu_push(&self, item: crate::mesh_emu::PendingMeshDraw) {
+        let bit = 1u64 << item.slot_index;
+        let mut d = self.deferred();
+        if (d.mesh_emu_batch_mask & bit) != 0 || d.mesh_emu_batch.len() >= crate::mesh_emu::RING {
+            let items = std::mem::take(&mut d.mesh_emu_batch);
+            d.mesh_emu_batch_mask = 0;
+            drop(d);
+            if !items.is_empty() {
+                crate::mesh_emu::flush_batch(self, &items);
+                self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
+            }
+            d = self.deferred();
+        }
+        d.mesh_emu_batch_mask |= bit;
+        d.mesh_emu_batch.push(item);
+        self.mesh_emu_holding.store(true, Ordering::Relaxed);
+    }
+
+    /// Number of times [`HostList::flush_mesh_emu`] has emitted commands into
+    /// this list so `draw::State` can invalidate cached root/PSO/topology state.
+    pub(crate) fn mesh_emu_flush_gen(&self) -> u32 {
+        self.mesh_emu_flush_gen.load(Ordering::Relaxed)
+    }
+
+    /// Flushes any queued emulated mesh draws into `self.list` in 3 GPU phases.
+    pub(crate) fn flush_mesh_emu(&self) {
+        if !self.mesh_emu_holding.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let items = {
+            let mut d = self.deferred();
+            d.mesh_emu_batch_mask = 0;
+            std::mem::take(&mut d.mesh_emu_batch)
+        };
+        if items.is_empty() {
+            return;
+        }
+        crate::mesh_emu::flush_batch(self, &items);
+        self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `output`
+    /// buffer on this list (`COMMON` on first use, else `NON_PIXEL_SHADER_RESOURCE`)
+    /// and marks it as `NON_PIXEL_SHADER_RESOURCE`.
+    pub(crate) fn mesh_emu_take_output(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+        let bit = 1u64 << idx;
+        let mut d = self.deferred();
+        if (d.mesh_emu_out_srv & bit) != 0 {
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        } else {
+            d.mesh_emu_out_srv |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
+    /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `indirect`
+    /// buffer on this list (`COMMON` on first use, else `INDIRECT_ARGUMENT`)
+    /// and marks it as `INDIRECT_ARGUMENT`.
+    pub(crate) fn mesh_emu_take_indirect(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+        let bit = 1u64 << idx;
+        let mut d = self.deferred();
+        if (d.mesh_emu_ind_arg & bit) != 0 {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            d.mesh_emu_ind_arg |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
+    /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `slot_map`
+    /// buffer on this list (`COMMON` on first use, else `NON_PIXEL_SHADER_RESOURCE`)
+    /// and marks it as `NON_PIXEL_SHADER_RESOURCE`.
+    pub(crate) fn mesh_emu_take_slot_map(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+        let bit = 1u64 << idx;
+        let mut d = self.deferred();
+        if (d.mesh_emu_map_srv & bit) != 0 {
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        } else {
+            d.mesh_emu_map_srv |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
+    /// Transitions all `mesh_emu` buffers touched by this recording back to
+    /// `COMMON` in a single batched `ResourceBarrier` call at list close.
+    fn mesh_emu_common(&self) {
+        let (out_mask, ind_mask, map_mask) = {
+            let mut d = self.deferred();
+            let masks = (d.mesh_emu_out_srv, d.mesh_emu_ind_arg, d.mesh_emu_map_srv);
+            d.mesh_emu_out_srv = 0;
+            d.mesh_emu_ind_arg = 0;
+            d.mesh_emu_map_srv = 0;
+            masks
+        };
+        if (out_mask | ind_mask | map_mask) == 0 {
+            return;
+        }
+        let Some(bufs) = crate::mesh_emu::buffers() else {
+            return;
+        };
+        let mut barriers = Vec::new();
+        for i in 0..bufs.slot_count() {
+            let bit = 1u64 << i;
+            let slot = bufs.slot(i);
+            if (out_mask & bit) != 0 {
+                barriers.push((
+                    &slot.output,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+            if (ind_mask & bit) != 0 {
+                barriers.push((
+                    &slot.indirect,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+            if (map_mask & bit) != 0 {
+                barriers.push((
+                    &slot.slot_map,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+        }
+        crate::mesh_emu::transitions(&self.list, &barriers);
     }
 
     /// Opens the list for recording on one of this thread's allocators,
@@ -12007,9 +12238,16 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
+        self.mesh_emu_holding.store(false, Ordering::Relaxed);
+        self.mesh_emu_flush_gen.store(0, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
             deferred.clear();
+            deferred.mesh_emu_batch.clear();
+            deferred.mesh_emu_batch_mask = 0;
+            deferred.mesh_emu_out_srv = 0;
+            deferred.mesh_emu_ind_arg = 0;
+            deferred.mesh_emu_map_srv = 0;
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
@@ -15082,6 +15320,7 @@ impl Meter {
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
+            crate::mesh_emu::report(frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -19321,6 +19560,8 @@ pub(crate) mod pix_test_support {
             pipelines: Mutex::default(),
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
+            mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
+            mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),

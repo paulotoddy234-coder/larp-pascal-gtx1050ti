@@ -115,6 +115,8 @@ mod memory;
 mod shadow;
 mod safecopy;
 mod staging;
+mod ambient;
+mod mesh_emu;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
 #[cfg(feature = "diagnostics")]

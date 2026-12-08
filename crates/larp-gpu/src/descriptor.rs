@@ -180,6 +180,16 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     Some((heap, heap.index(handle)?))
 }
 
+/// The host GPU descriptor handle for the shader-visible descriptor at
+/// `handle`, if its heap has been mirrored to the host.
+pub(crate) fn host_gpu_handle(
+    handle: u64,
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE> {
+    let (heap, index) = shader_slot(handle)?;
+    let host = heap.host.get()?.as_ref()?;
+    Some(host.gpu_handle(index))
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
