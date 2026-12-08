@@ -904,9 +904,21 @@ impl HostPipeline {
                     return None;
                 }
             };
+            // With no pixel stage (shadow maps, depth pre-passes) only the position and
+            // the other system values are read from the emulation's buffer: the mesh
+            // program's position-only variant stores those alone, and the host compiler
+            // drops the work of the attributes nothing reads. Same buffer layout and same
+            // resources (a subset), so the roots above stand for it too.
+            let cs_dxil: &[u8] = if stages.len() == 1 {
+                ms_shader
+                    .position_only_translated()
+                    .map_or(ms_translated.host.dxil.as_slice(), |t| t.host.dxil.as_slice())
+            } else {
+                ms_translated.host.dxil.as_slice()
+            };
             let cs_code = D3D12_SHADER_BYTECODE {
-                pShaderBytecode: ms_translated.host.dxil.as_ptr().cast(),
-                BytecodeLength: ms_translated.host.dxil.len(),
+                pShaderBytecode: cs_dxil.as_ptr().cast(),
+                BytecodeLength: cs_dxil.len(),
             };
             let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: borrowed pointer never released by desc.
@@ -914,7 +926,7 @@ impl HostPipeline {
                 CS: cs_code,
                 ..Default::default()
             };
-            let cs_name = super::blobs::name("mesh-emu-cs", &cs_root_blob, &[&ms_translated.host.dxil], "");
+            let cs_name = super::blobs::name("mesh-emu-cs", &cs_root_blob, &[cs_dxil], "");
             let cs_pso = match super::blobs::pipeline(&cs_name, "mesh-emu-cs", |cached| unsafe {
                 host.device.CreateComputePipelineState(&*with_cached(&cs_desc, cached, |d, c| d.CachedPSO = c))
             }) {

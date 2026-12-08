@@ -67,6 +67,9 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// An emulated mesh program's position-only variant
+    /// ([`Shader::position_only_translated`]).
+    position_only: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -116,6 +119,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                position_only: OnceLock::new(),
             })
         })
         .clone()
@@ -311,6 +315,43 @@ impl Shader {
     }
 }
 
+impl Shader {
+    /// An emulated mesh program's position-only variant
+    /// (`larp_shader::emit::translate_position_only`), for its pipelines with no
+    /// pixel stage: the same program storing only its system-value outputs, so the
+    /// host compiler leaves out the attributes nothing reads. `None` for other
+    /// programs, a replaced one, when the variant does not translate, or with
+    /// `LARP_MESH_POSITION_ONLY=0`.
+    pub(crate) fn position_only_translated(&self) -> Option<&Translated> {
+        static ON: OnceLock<bool> = OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            !std::env::var("LARP_MESH_POSITION_ONLY").is_ok_and(|v| v.trim() == "0")
+        });
+        if !on || self.stage != "mesh" || !larp_shader::emit::mesh_emulation() {
+            return None;
+        }
+        if self.translated()?.replaced {
+            return None;
+        }
+        timed(&self.position_only, || {
+            let zone = larp_tracy::zone!("shader translation (position-only variant)", "{}", self.hash);
+            let done = translate_position_only(&self.container);
+            drop(zone);
+            match done {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        error = %e,
+                        "mesh emulation: position-only variant does not translate, the full program is used"
+                    );
+                    None
+                }
+            }
+        })
+    }
+}
+
 /// The time taken to have a shader's translation (or its quad mask
 /// variant's), in ns since the start: by the thread that made it (with the
 /// cache's read and the console program's parse; a variant's includes its
@@ -385,6 +426,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        position_only: OnceLock::new(),
     }))
 }
 
@@ -417,6 +459,19 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     } else {
         crate::shader_cache::host_shader(container)?
     };
+    Ok(native_half(host, programs))
+}
+
+/// [`translate`] as the position-only variant of an emulated mesh program.
+fn translate_position_only(container: &[u8]) -> Result<Translated, String> {
+    use larp_shader::{Container, FourCC};
+    crate::descriptor::host::probe_view_limit();
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let host = crate::shader_cache::host_shader_position_only(container)?;
     Ok(native_half(host, programs))
 }
 

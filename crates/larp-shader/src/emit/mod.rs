@@ -393,6 +393,14 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// [`translate`] of a mesh program's container under mesh emulation, as the
+/// position-only variant for pipelines with no pixel stage: only its system-value
+/// outputs are stored (`lower::with_position_only`). Other programs translate as by
+/// [`translate`].
+pub fn translate_position_only(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_position_only(|| translate(container))
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels

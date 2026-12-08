@@ -291,6 +291,9 @@ pub(crate) fn flush_batch(list: &crate::host::HostList, items: &[PendingMeshDraw
     let l = &list.list;
     let has_indirect = items.iter().any(|item| item.direct_groups == 0);
 
+    // Card time by phase (`LARP_CARD_TIMES`): what the emulation costs apart
+    // from the title's culling work before it.
+    crate::cardzones::own(list, "layer: mesh emu 0, slots to UAV");
     // Phase 0: Transition all batch slots' `output` (and indirect slots' `indirect`) to UAV in ONE call.
     // Stack-allocated to avoid ~3,000 heap Vec allocations per frame.
     let mut to_uav_buf: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 2] =
@@ -323,6 +326,7 @@ pub(crate) fn flush_batch(list: &crate::host::HostList, items: &[PendingMeshDraw
 
     // Phase 1: All `PREP_FAST` dispatches for indirect items back-to-back (1 root/PSO bind).
     if has_indirect {
+        crate::cardzones::own(list, "layer: mesh emu 1, indirect args");
         unsafe {
             l.SetComputeRootSignature(&bufs.prep_fast_root);
             l.SetPipelineState(&bufs.prep_fast_pso);
@@ -361,6 +365,7 @@ pub(crate) fn flush_batch(list: &crate::host::HostList, items: &[PendingMeshDraw
     }
 
     // Phase 2: All emulated mesh compute dispatches back-to-back.
+    crate::cardzones::own(list, "layer: mesh emu 2, mesh programs");
     let mut cur_cs_root = 0usize;
     let mut cur_cs_pso = 0usize;
     unsafe {
@@ -409,6 +414,7 @@ pub(crate) fn flush_batch(list: &crate::host::HostList, items: &[PendingMeshDraw
         }
     }
 
+    crate::cardzones::own(list, "layer: mesh emu 3, outputs to reads");
     // Transition all batch slots' `output` from UAV -> NON_PIXEL_SHADER_RESOURCE in ONE call.
     let mut to_srv_buf: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING] =
         [None; RING];
@@ -427,6 +433,7 @@ pub(crate) fn flush_batch(list: &crate::host::HostList, items: &[PendingMeshDraw
     transitions_opt(l, &to_srv_buf[..n_srv]);
 
     // Phase 3: All unpack-VS + PS graphics draws back-to-back.
+    crate::cardzones::own(list, "layer: mesh emu 4, unpack draws");
     let mut cur_gfx_root = 0usize;
     let mut cur_gfx_pso = 0usize;
     unsafe {
@@ -473,6 +480,9 @@ pub(crate) fn flush_batch(list: &crate::host::HostList, items: &[PendingMeshDraw
             }
         }
     }
+    // What the title records next is its own; marked here so it is not
+    // summed into the draws above when it takes no mark of its own.
+    crate::cardzones::own(list, "title work after a mesh emu batch");
 }
 
 /// Stack-backed batch transition helper used by `flush_batch` (zero heap allocs).

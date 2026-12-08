@@ -110,6 +110,14 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// The position-only variant of an emulated mesh program's translation
+/// (`larp_shader::emit::translate_position_only`), from the cache when there is
+/// one: an entry of its own, beside the program's translation.
+pub(crate) fn host_shader_position_only(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_position_only(c).map_err(|e| e.to_string());
+    translation(container, "shader-mesh-position.dxil", translate)
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,

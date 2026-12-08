@@ -2441,6 +2441,23 @@ thread_local! {
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_position_only`].
+    static POSITION_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with emulated mesh programs lowered as their position-only variant
+/// ([`super::translate_position_only`]): of their vertex and primitive outputs only
+/// the system values (position, clip and cull distances, render target and viewport
+/// index) are stored to the emulation's buffer; the title's own attributes (UVs,
+/// normals, colours) are not. For pipelines with no pixel stage (shadow maps, depth
+/// pre-passes) nothing reads those, and without the stores the host compiler drops
+/// the code that made them. The buffer's layout is unchanged, so the unpack vertex
+/// program and the rest of the pipeline are those of the full variant.
+pub(super) fn with_position_only<R>(f: impl FnOnce() -> R) -> R {
+    let was = POSITION_ONLY.replace(true);
+    let r = f();
+    POSITION_ONLY.set(was);
+    r
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -14949,7 +14966,17 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let mut items: Vec<(u32, V, Option<bool>)> = Vec::with_capacity(stores.len());
+        let position_only = POSITION_ONLY.get();
         for &(id, col, value, half) in stores {
+            // The position-only variant keeps system values alone (kind 0 is an
+            // arbitrary, title-defined attribute): `with_position_only`.
+            if position_only {
+                let m = self.mesh_emu.as_ref().expect("mesh emu");
+                let sigs = if primitive { &m.prim_sigs } else { &m.vertex_sigs };
+                if sigs[id].kind == 0 {
+                    continue;
+                }
+            }
             let x = self.i32_of(value)?;
             let slot = {
                 let m = self.mesh_emu.as_mut().expect("mesh emu");
@@ -14962,6 +14989,9 @@ impl<'a> Lower<'a> {
                 offsets[id] + u32::from(col)
             };
             items.push((slot, x, half));
+        }
+        if items.is_empty() {
+            return Ok(());
         }
         items.sort_by_key(|&(slot, _, _)| slot);
         let mut deduped: Vec<(u32, V, Option<bool>)> = Vec::with_capacity(items.len());
