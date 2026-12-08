@@ -163,7 +163,8 @@ fn set() -> Set {
         }
         if !crate::rt::on() {
             tracing::info!(
-                "ambient fallback: enabled automatically at 0.72 (once=0, hold=0.45, floor=0.22, alpha=0.5, air_room=1, aside=1; set LARP_AMBIENT=0 to disable)"
+                "ambient fallback: enabled automatically at 0.72 (once=0, hold=0.45, floor={}, alpha=0.5, air_room=1, aside=1; set LARP_AMBIENT=0 to disable)",
+                floor_level()
             );
             return Set::Estimate(0.72);
         }
@@ -317,9 +318,9 @@ fn specular() -> Option<Specular> {
         }
         if !crate::rt::on() {
             tracing::info!(
-                "ambient specular fallback: enabled automatically at 0.75,0.25 (fill=1; set LARP_AMBIENT_SPECULAR=0 to disable)"
+                "ambient specular fallback: enabled automatically at 0.75,0.0 (fill=1; set LARP_AMBIENT_SPECULAR=0 to disable)"
             );
-            return Some(Specular { share: 0.75, sky: 0.25 });
+            return Some(Specular { share: 0.75, sky: 0.0 });
         }
         None
     })
@@ -468,15 +469,25 @@ void keep(uint3 at : SV_DispatchThreadID) {
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
+groupshared float3 sh_mean[64];
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void mean() {
-    float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
-    float4 was = cells[CELLS];
-    float3 now = sum / CELLS;
-    float rate = HOLD > 0.0 && dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
+[numthreads(64, 1, 1)]
+void mean(uint tid : SV_GroupIndex) {
+    float3 acc = 0;
+    for (uint i = tid; i < CELLS; i += 64) acc += cells[i].rgb;
+    sh_mean[tid] = acc;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint stride = 32; stride > 0; stride >>= 1) {
+        if (tid < stride) sh_mean[tid] += sh_mean[tid + stride];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid == 0) {
+        float4 was = cells[CELLS];
+        float3 now = sh_mean[0] / CELLS;
+        float rate = HOLD > 0.0 && dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
+        cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
+    }
 }
 #endif
 
@@ -491,37 +502,50 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
+groupshared float4 sh_cpos[128];
+groupshared float3 sh_clight[128];
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
+[numthreads(16, 8, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     // The CPU can record a keep ahead of a gather that executes first.
-    if (cells[CELLS].a == 0.0) return;
+    bool valid = (cells[CELLS].a != 0.0) && (at.x < PX && at.y < PY);
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+    float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : float3(0, 0, 1);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        float w = c.w / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    for (uint tile = 0; tile < CELLS; tile += 128) {
+        uint idx = tile + tid;
+        sh_cpos[tid] = cells[CELLS + 1 + idx];
+        sh_clight[tid] = cells[idx].rgb;
+        GroupMemoryBarrierWithGroupSync();
+        if (valid) {
+            for (uint k = 0; k < 128; k++) {
+                float4 c = sh_cpos[k];
+                float3 L = sh_clight[k];
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float w = c.w * rcp(dd + r2);
+                float3 dir = d * rsqrt(dd + 0.25 * r2);
+                whole += w;
+                toward += w * dir;
+                light += w * L;
+                red += w * L.r * dir;
+                green += w * L.g * dir;
+                blue += w * L.b * dir;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
+    if (!valid) return;
     whole = max(whole, 1e-6);
-    light /= whole;
-    toward /= whole;
+    float inv_whole = rcp(whole);
+    light *= inv_whole;
+    toward *= inv_whole;
     uint at0 = (at.y * PX + at.x) * 3;
-    points[at0] = float4(red / whole - light.r * toward, light.r);
-    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
-    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+    points[at0] = float4(red * inv_whole - light.r * toward, light.r);
+    points[at0 + 1] = float4(green * inv_whole - light.g * toward, light.g);
+    points[at0 + 2] = float4(blue * inv_whole - light.b * toward, light.b);
     // The UAV barrier after this dispatch makes the points and flag visible together.
     if (at0 == 0) points[POINTS_READY] = float4(1, 0, 0, 0);
 }
@@ -738,7 +762,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
         float3 room_chroma = clamp(cells[CELLS].rgb / room_luma, 0.65, 1.45);
         floor_tint = lerp(floor_tint, room_chroma, 0.35);
     }
-    float3 floor_light = floor_tint * (0.22 * open);
+    // Minimal non-RT dark-cutscene safety floor: scales proportionally with
+    // `room_luma` (capped at `FLOOR`, default 0.15) with a tiny 0.02 minimum so
+    // pitch-black non-RT interior cutscenes never collapse to 0.0, while daytime,
+    // indoor, and night lighting stay faithful to the original game's auto-exposure.
+    float adaptive_floor = (FLOOR > 0.0)
+        ? min(FLOOR, max(min(FLOOR, 0.02), room_luma * 0.25))
+        : 0.0;
+    float3 floor_light = floor_tint * (adaptive_floor * open);
     found = (isnan(found) || isinf(found)) ? floor_light : max(found, floor_light);
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
@@ -805,6 +836,19 @@ const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 /// ray tracing off (old GitHub issue #1395). Towards a bright window the cap still rises with the
 /// distance to the window's light, so daylight haze and sunbeams outdoors stay. Port of
 /// dheerajc8073's fork commit 23e8243c3, where it was unconditional.
+/// Minimum indirect GI floor for non-RT dark cutscenes (`LARP_AMBIENT_FLOOR`;
+/// defaults to 0.15 when ray tracing is off, scaled by scene luminance so
+/// daytime/night lighting and auto-exposure stay faithful to stock).
+fn floor_level() -> f32 {
+    static FLOOR: OnceLock<f32> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        if let Ok(v) = std::env::var("LARP_AMBIENT_FLOOR") {
+            return v.trim().parse::<f32>().ok().filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(0.0);
+        }
+        if !crate::rt::on() { 0.15 } else { 0.0 }
+    })
+}
+
 fn air_room_asked() -> bool {
     match std::env::var_os("LARP_AMBIENT_AIR_ROOM") {
         Some(v) => v == "1",
@@ -834,7 +878,11 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n#define HOLD {:?}\n{SOURCE}", hold()), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(
+            &format!("#define {part}\n#define HOLD {:?}\n#define FLOOR {:?}\n{SOURCE}", hold(), floor_level()),
+            entry,
+            s!("cs_5_1"),
+        )?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -1325,7 +1373,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run(&pass.gather, 10, 12, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -1333,7 +1381,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
                 run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                run(&pass.gather, 10, 12, 1);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
@@ -1361,8 +1409,7 @@ mod tests {
             ("BOUND", s!("bound_light")),
         ];
         for (part, entry) in passes {
-            let code = crate::host::compile(&format!("#define {part}
-{SOURCE}"), entry, s!("cs_5_1"));
+            let code = crate::host::compile(&format!("#define {part}\n#define FLOOR 0.55\n{SOURCE}"), entry, s!("cs_5_1"));
             assert!(code.is_ok(), "{part}: {:?}", code.err());
         }
     }

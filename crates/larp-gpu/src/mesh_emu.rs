@@ -1,4 +1,4 @@
-//! Runtime buffers and indirect-dispatch preparation for compute-emulated mesh
+﻿//! Runtime buffers and indirect-dispatch preparation for compute-emulated mesh
 //! shaders (`larp_shader::emit::MeshEmu`).
 //!
 //! Each emulated mesh draw runs two passes on the same command list:
@@ -81,6 +81,21 @@ pub(crate) const INDIRECT_DISPATCH_OFFSET: u64 = 0;
 /// Byte offset of `D3D12_DRAW_ARGUMENTS` inside `Slot::indirect`.
 pub(crate) const INDIRECT_DRAW_OFFSET: u64 = 16;
 
+/// Byte offset of `D3D12_DISPATCH_ARGUMENTS` for `COMPACT` inside `Slot::indirect`.
+pub(crate) const INDIRECT_COMPACT_DISPATCH_OFFSET: u64 = 32;
+
+/// Byte offset of compacted `u32` vertex IDs inside `Slot::compact` (bytes `0..20`
+/// hold `D3D12_DRAW_INDEXED_ARGUMENTS`, byte `24` holds `total_prims`).
+pub(crate) const COMPACT_IB_OFFSET: u64 = 32;
+
+/// Combined read-only state for `Slot::compact` during Phase 3 (`IASetIndexBuffer` + `ExecuteIndirect`).
+pub(crate) const COMPACT_READ_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_INDEX_BUFFER.0 | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0,
+);
+
+/// Fallback per-slot sizes for the compacted index buffer (`Slot::compact`).
+const COMPACT_FALLBACK_SIZES: &[u64] = &[2 << 20, 1 << 20, 512 << 10];
+
 /// One set of intermediate GPU buffers used by an emulated mesh draw.
 pub(crate) struct Slot {
     pub(crate) index: usize,
@@ -90,6 +105,8 @@ pub(crate) struct Slot {
     pub(crate) indirect_va: u64,
     pub(crate) slot_map: ID3D12Resource,
     pub(crate) slot_map_va: u64,
+    pub(crate) compact: ID3D12Resource,
+    pub(crate) compact_va: u64,
 }
 
 /// Shared host-side resources for emulated mesh shader execution.
@@ -97,10 +114,15 @@ pub(crate) struct Buffers {
     pub(crate) slots: [Slot; RING],
     pub(crate) next: AtomicUsize,
     pub(crate) output_bytes: u64,
+    pub(crate) compact_bytes: u64,
     pub(crate) prep_root: ID3D12RootSignature,
     pub(crate) prep_pso: ID3D12PipelineState,
     pub(crate) prep_fast_root: ID3D12RootSignature,
     pub(crate) prep_fast_pso: ID3D12PipelineState,
+    pub(crate) prep_compact_root: ID3D12RootSignature,
+    pub(crate) prep_compact_pso: ID3D12PipelineState,
+    pub(crate) compact_root: ID3D12RootSignature,
+    pub(crate) compact_pso: ID3D12PipelineState,
     /// Permanent zeroed upload-heap (`GENERIC_READ`) buffer bound as the unused
     /// `slot_map` SRV during direct dispatches and `single_fast` indirect draws
     /// so `slot.slot_map` is never implicitly promoted on those paths.
@@ -109,6 +131,7 @@ pub(crate) struct Buffers {
     pub(crate) dummy_srv_va: u64,
     pub(crate) dispatch_sig: ID3D12CommandSignature,
     pub(crate) draw_sig: ID3D12CommandSignature,
+    pub(crate) draw_indexed_sig: ID3D12CommandSignature,
 }
 
 // SAFETY: D3D12 resources, root signatures, PSOs and command signatures are
@@ -242,8 +265,31 @@ impl GfxBindings {
 
 /// One deferred emulated mesh draw (direct `DispatchMesh` or `single_fast`
 /// indirect `ExecuteIndirect`) queued on a `HostList` for 3-phase batched
-/// execution (`N× PREP_FAST` -> 1 barrier -> `N× mesh CS` -> 1 barrier ->
-/// `N× unpack VS + PS`).
+/// execution (`N脳 PREP_FAST` -> 1 barrier -> `N脳 mesh CS` -> 1 barrier ->
+/// `N脳 unpack VS + PS`).
+/// Deferred rasterizer / output-merger state change recorded while an emulated
+/// mesh batch is open so viewport, scissor, stencil, blend, and depth-bounds
+/// updates never force a Compute<->Graphics pipeline flush.
+pub(crate) enum OmChange {
+    Viewports(Vec<D3D12_VIEWPORT>),
+    Scissors(Vec<windows::Win32::Foundation::RECT>),
+    BlendFactor(Option<[f32; 4]>),
+    StencilRef(u32),
+    DepthBounds(f32, f32),
+}
+
+fn apply_om(list: &crate::host::HostList, changes: &[OmChange]) {
+    for change in changes {
+        match change {
+            OmChange::Viewports(v) => crate::draw::viewports(list, v),
+            OmChange::Scissors(r) => crate::draw::scissors(list, r),
+            OmChange::BlendFactor(f) => crate::draw::blend_factor(list, f.as_ref()),
+            OmChange::StencilRef(r) => crate::draw::stencil_ref(list, *r),
+            OmChange::DepthBounds(min, max) => crate::draw::depth_bounds(list, *min, *max),
+        }
+    }
+}
+
 pub(crate) struct PendingMeshDraw {
     pub(crate) slot_index: usize,
     /// Non-zero for direct `DispatchMesh` (skips `PREP_FAST` and `slot.indirect`);
@@ -254,6 +300,7 @@ pub(crate) struct PendingMeshDraw {
     pub(crate) args_off: u32,
     pub(crate) cap: u32,
     pub(crate) max_primitives: u32,
+    pub(crate) group_bytes: u32,
     pub(crate) cs_pso: ID3D12PipelineState,
     pub(crate) cs_root: ID3D12RootSignature,
     pub(crate) cs_uav_param: u32,
@@ -264,6 +311,7 @@ pub(crate) struct PendingMeshDraw {
     pub(crate) gfx_root: ID3D12RootSignature,
     pub(crate) gfx_srv_param: u32,
     pub(crate) gfx_bindings: GfxBindings,
+    pub(crate) pre_om: Vec<OmChange>,
 }
 
 /// Returns whether 3-phase emulated mesh batching is enabled (default: on).
@@ -272,15 +320,28 @@ pub(crate) fn batch_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_MESH_EMU_BATCH").is_none_or(|v| v != "0"))
 }
 
-/// Flushes a batch of up to `RING` deferred emulated mesh draws in 3 GPU phases:
-/// 1. All `N` `PREP_FAST` dispatches (1 root/PSO bind + 1 batched UAV transition)
-/// 2. All `N` mesh compute dispatches (1 batched `UAV -> INDIRECT_ARGUMENT` barrier)
-/// 3. All `N` unpack-VS + PS graphics draws (1 batched `UAV -> NON_PIXEL_SHADER_RESOURCE` barrier)
-///
-/// This reduces Volta/Pascal Compute<->Graphics context switches and full
-/// pipeline barriers by up to 32x.
-pub(crate) fn flush_batch(list: &crate::host::HostList, items: &[PendingMeshDraw]) {
+/// Returns whether GPU primitive stream compaction (`COMPACT` -> `DrawIndexedInstanced`)
+/// is enabled (default: off on Volta because its 2 extra barriers add WFI drain latency;
+/// set `LARP_MESH_EMU_COMPACT=1` to enable).
+pub(crate) fn compact_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_EMU_COMPACT").is_some_and(|v| v == "1"))
+}
+
+/// Flushes a batch of up to `RING` deferred emulated mesh draws in batched GPU phases:
+/// 1. All `N` `PREP` dispatches (1 root/PSO bind + 1 batched UAV transition)
+/// 2. All `N` mesh compute dispatches (1 batched `UAV -> INDIRECT_ARGUMENT` / `output -> UAV` barrier)
+/// 2.5. (When `compact_enabled()`) All `N` `COMPACT` dispatches scanning `output` and writing only
+///      non-culled triangles into `slot.compact` (`IndexBuffer` + `D3D12_DRAW_INDEXED_ARGUMENTS`)
+/// 3. All `N` unpack-VS + PS graphics draws back-to-back, replaying any deferred OM/RS state
+///    changes in exact title order (including `tail_om` after the final draw).
+pub(crate) fn flush_batch(
+    list: &crate::host::HostList,
+    items: &[PendingMeshDraw],
+    tail_om: &[OmChange],
+) {
     if items.is_empty() {
+        apply_om(list, tail_om);
         return;
     }
     STAT_FLUSHES.fetch_add(1, Ordering::Relaxed);
@@ -290,42 +351,112 @@ pub(crate) fn flush_batch(list: &crate::host::HostList, items: &[PendingMeshDraw
     };
     let l = &list.list;
     let has_indirect = items.iter().any(|item| item.direct_groups == 0);
+    let use_compact = compact_enabled();
 
     // Card time by phase (`LARP_CARD_TIMES`): what the emulation costs apart
     // from the title's culling work before it.
     crate::cardzones::own(list, "layer: mesh emu 0, slots to UAV");
-    // Phase 0: Transition all batch slots' `output` (and indirect slots' `indirect`) to UAV in ONE call.
-    // Stack-allocated to avoid ~3,000 heap Vec allocations per frame.
-    let mut to_uav_buf: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 2] =
+    // Phase 0 + 1: Transition `indirect` (and `compact` when enabled) to UAV so Phase 1
+    // overlaps with the previous batch's graphics draws draining from `output`.
+    let mut pre_cs_buf: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 2] =
         [None; RING * 2];
-    let mut n_uav = 0usize;
-    for item in items {
-        let slot = bufs.slot(item.slot_index);
-        if item.direct_groups == 0 {
+    let mut n_pre_cs = 0usize;
+
+    if use_compact {
+        let mut to_prep_uav: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 2] =
+            [None; RING * 2];
+        let mut n_prep_uav = 0usize;
+        for item in items {
+            let slot = bufs.slot(item.slot_index);
+            if item.direct_groups == 0 {
+                let ind_before = list.mesh_emu_take_indirect(item.slot_index);
+                if ind_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_prep_uav < RING * 2 {
+                    to_prep_uav[n_prep_uav] = Some((
+                        &slot.indirect,
+                        ind_before,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ));
+                    n_prep_uav += 1;
+                }
+            }
+            let comp_before = list.mesh_emu_take_compact(item.slot_index);
+            if comp_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_prep_uav < RING * 2 {
+                to_prep_uav[n_prep_uav] = Some((
+                    &slot.compact,
+                    comp_before,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+                n_prep_uav += 1;
+            }
+        }
+        transitions_opt(l, &to_prep_uav[..n_prep_uav]);
+
+        // Phase 1: Initialize `compact` header (and `indirect` for indirect draws) in ONE PSO bind.
+        unsafe {
+            l.SetComputeRootSignature(&bufs.prep_compact_root);
+            l.SetPipelineState(&bufs.prep_compact_pso);
+            for item in items {
+                let slot = bufs.slot(item.slot_index);
+                let consts: [u32; 4] = [
+                    item.cap,
+                    item.max_primitives,
+                    item.args_off,
+                    item.direct_groups,
+                ];
+                l.SetComputeRoot32BitConstants(0, 4, consts.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(
+                    1,
+                    if item.direct_groups == 0 { item.args_base } else { bufs.dummy_srv_va },
+                );
+                l.SetComputeRootUnorderedAccessView(
+                    2,
+                    if item.direct_groups == 0 { slot.indirect_va } else { slot.compact_va },
+                );
+                l.SetComputeRootUnorderedAccessView(3, slot.compact_va);
+                l.Dispatch(1, 1, 1);
+            }
+        }
+
+        if has_indirect {
+            for item in items {
+                if item.direct_groups != 0 {
+                    continue;
+                }
+                let slot = bufs.slot(item.slot_index);
+                if n_pre_cs < RING * 2 {
+                    pre_cs_buf[n_pre_cs] = Some((
+                        &slot.indirect,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    ));
+                    n_pre_cs += 1;
+                }
+            }
+        }
+    } else if has_indirect {
+        let mut to_ind_uav: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING] =
+            [None; RING];
+        let mut n_ind_uav = 0usize;
+        for item in items {
+            if item.direct_groups != 0 {
+                continue;
+            }
+            let slot = bufs.slot(item.slot_index);
             let ind_before = list.mesh_emu_take_indirect(item.slot_index);
-            if ind_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_uav < RING * 2 {
-                to_uav_buf[n_uav] = Some((
+            if ind_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_ind_uav < RING {
+                to_ind_uav[n_ind_uav] = Some((
                     &slot.indirect,
                     ind_before,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 ));
-                n_uav += 1;
+                n_ind_uav += 1;
             }
         }
-        let out_before = list.mesh_emu_take_output(item.slot_index);
-        if out_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_uav < RING * 2 {
-            to_uav_buf[n_uav] = Some((
-                &slot.output,
-                out_before,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            ));
-            n_uav += 1;
-        }
-    }
-    transitions_opt(l, &to_uav_buf[..n_uav]);
+        transitions_opt(l, &to_ind_uav[..n_ind_uav]);
+        // Flush any prior compute UAV writes into the title's indirect args buffer
+        // before PREP_FAST reads `item.args_base` via root SRV (critical on AMD RDNA 1).
+        uav_barrier_all(l);
 
-    // Phase 1: All `PREP_FAST` dispatches for indirect items back-to-back (1 root/PSO bind).
-    if has_indirect {
         crate::cardzones::own(list, "layer: mesh emu 1, indirect args");
         unsafe {
             l.SetComputeRootSignature(&bufs.prep_fast_root);
@@ -343,26 +474,36 @@ pub(crate) fn flush_batch(list: &crate::host::HostList, items: &[PendingMeshDraw
             }
         }
 
-        // Transition indirect items' `indirect` from UAV -> INDIRECT_ARGUMENT in ONE call.
-        let mut to_ind_buf: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING] =
-            [None; RING];
-        let mut n_ind = 0usize;
         for item in items {
             if item.direct_groups != 0 {
                 continue;
             }
             let slot = bufs.slot(item.slot_index);
-            if n_ind < RING {
-                to_ind_buf[n_ind] = Some((
+            if n_pre_cs < RING * 2 {
+                pre_cs_buf[n_pre_cs] = Some((
                     &slot.indirect,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                 ));
-                n_ind += 1;
+                n_pre_cs += 1;
             }
         }
-        transitions_opt(l, &to_ind_buf[..n_ind]);
     }
+
+    // Queue all batch slots' `output` (-> UAV) and emit ONE combined barrier before Phase 2.
+    for item in items {
+        let slot = bufs.slot(item.slot_index);
+        let out_before = list.mesh_emu_take_output(item.slot_index);
+        if out_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_pre_cs < RING * 2 {
+            pre_cs_buf[n_pre_cs] = Some((
+                &slot.output,
+                out_before,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ));
+            n_pre_cs += 1;
+        }
+    }
+    transitions_opt(l, &pre_cs_buf[..n_pre_cs]);
 
     // Phase 2: All emulated mesh compute dispatches back-to-back.
     crate::cardzones::own(list, "layer: mesh emu 2, mesh programs");
@@ -432,15 +573,74 @@ pub(crate) fn flush_batch(list: &crate::host::HostList, items: &[PendingMeshDraw
     }
     transitions_opt(l, &to_srv_buf[..n_srv]);
 
+    // Phase 2.5: Compact non-culled primitive indices into `slot.compact` (`IndexBuffer`
+    // + `D3D12_DRAW_INDEXED_ARGUMENTS`) so 60-80% culled triangles never enter IA/VS.
+    if use_compact {
+        uav_barrier_all(l);
+        let max_compact_indices = ((bufs.compact_bytes - COMPACT_IB_OFFSET) / 4) as u32;
+        unsafe {
+            l.SetComputeRootSignature(&bufs.compact_root);
+            l.SetPipelineState(&bufs.compact_pso);
+            for item in items {
+                let slot = bufs.slot(item.slot_index);
+                let consts: [u32; 4] = [
+                    item.max_primitives,
+                    item.group_bytes,
+                    max_compact_indices,
+                    0,
+                ];
+                l.SetComputeRoot32BitConstants(0, 4, consts.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(1, slot.output_va);
+                l.SetComputeRootUnorderedAccessView(2, slot.compact_va);
+                if item.direct_groups != 0 {
+                    let total_prims = item.direct_groups.saturating_mul(item.max_primitives);
+                    let groups = total_prims.div_ceil(128);
+                    if groups > 0 {
+                        l.Dispatch(groups, 1, 1);
+                    }
+                } else {
+                    l.ExecuteIndirect(
+                        &bufs.dispatch_sig,
+                        1,
+                        &slot.indirect,
+                        INDIRECT_COMPACT_DISPATCH_OFFSET,
+                        None,
+                        0,
+                    );
+                }
+            }
+        }
+
+        let mut to_comp_read: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING] =
+            [None; RING];
+        let mut n_comp = 0usize;
+        for item in items {
+            let slot = bufs.slot(item.slot_index);
+            if n_comp < RING {
+                to_comp_read[n_comp] = Some((
+                    &slot.compact,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    COMPACT_READ_STATE,
+                ));
+                n_comp += 1;
+            }
+        }
+        transitions_opt(l, &to_comp_read[..n_comp]);
+    }
+
     // Phase 3: All unpack-VS + PS graphics draws back-to-back.
     crate::cardzones::own(list, "layer: mesh emu 4, unpack draws");
     let mut cur_gfx_root = 0usize;
     let mut cur_gfx_pso = 0usize;
+    let ib_bytes = (bufs.compact_bytes - COMPACT_IB_OFFSET) as u32;
     unsafe {
         l.IASetPrimitiveTopology(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
         );
         for item in items {
+            if !item.pre_om.is_empty() {
+                apply_om(list, &item.pre_om);
+            }
             let slot = bufs.slot(item.slot_index);
             let root_raw = windows::core::Interface::as_raw(&item.gfx_root) as usize;
             let pso_raw = windows::core::Interface::as_raw(&item.gfx_pso) as usize;
@@ -466,7 +666,22 @@ pub(crate) fn flush_batch(list: &crate::host::HostList, items: &[PendingMeshDraw
                 }
             }
             l.SetGraphicsRootShaderResourceView(item.gfx_srv_param, slot.output_va);
-            if item.direct_groups != 0 {
+            if use_compact {
+                let ibv = D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: slot.compact_va + COMPACT_IB_OFFSET,
+                    SizeInBytes: ib_bytes,
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                };
+                l.IASetIndexBuffer(Some(&ibv));
+                l.ExecuteIndirect(
+                    &bufs.draw_indexed_sig,
+                    1,
+                    &slot.compact,
+                    0,
+                    None,
+                    0,
+                );
+            } else if item.direct_groups != 0 {
                 l.DrawInstanced(item.direct_groups * item.max_primitives * 3, 1, 0, 0);
             } else {
                 l.ExecuteIndirect(
@@ -479,6 +694,9 @@ pub(crate) fn flush_batch(list: &crate::host::HostList, items: &[PendingMeshDraw
                 );
             }
         }
+    }
+    if !tail_om.is_empty() {
+        apply_om(list, tail_om);
     }
     // What the title records next is its own; marked here so it is not
     // summed into the draws above when it takes no mark of its own.
@@ -652,7 +870,7 @@ RWByteAddressBuffer slot_map: register(u1);
 void main() {
     // Fast path for single-record indirect mesh dispatches without a count
     // buffer (nearly 100% of GTA VI's indirect mesh draws): no loop and no
-    // slot_map writes — the mesh CS uses local_group directly (base_group = 0).
+    // slot_map writes 鈥?the mesh CS uses local_group directly (base_group = 0).
     if (max_cmds == 1u && has_count_buf == 0u) {
         uint gx = args_buf.Load(args_offset + dispatch_arg_offset);
         uint emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
@@ -706,6 +924,99 @@ void main() {
 }
 "#;
 
+/// Phase-1 setup shader for compacted batched mesh draws (handles both indirect
+/// and direct draws in a single PSO bind).
+const PREP_COMPACT_SOURCE: &str = r#"
+cbuffer PrepCompactArgs : register(b0) {
+    uint group_cap;
+    uint max_primitives;
+    uint args_offset;
+    uint direct_groups;
+};
+
+ByteAddressBuffer args_buf   : register(t0);
+RWByteAddressBuffer out_ind  : register(u0);
+RWByteAddressBuffer out_comp : register(u1);
+
+[numthreads(1, 1, 1)]
+void main() {
+    uint emitted = direct_groups;
+    if (emitted == 0u) {
+        uint gx = args_buf.Load(args_offset);
+        emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
+        uint total_prims = emitted * max_primitives;
+        uint compact_groups = (total_prims + 127u) >> 7;
+        out_ind.Store3(0, uint3(emitted, 1, 1));
+        out_ind.Store4(16, uint4(total_prims * 3u, 1, 0, 0));
+        out_ind.Store3(32, uint3(compact_groups, 1, 1));
+        out_comp.Store4(0, uint4(0, 1, 0, 0));
+        out_comp.Store3(16, uint3(0, total_prims, 0));
+    } else {
+        uint total_prims = emitted * max_primitives;
+        out_comp.Store4(0, uint4(0, 1, 0, 0));
+        out_comp.Store3(16, uint3(0, total_prims, 0));
+    }
+}
+"#;
+
+/// Phase-2.5 GPU stream compaction shader: scans `mesh_out` packed primitive
+/// index words (bit 31 = culled), performs a 128-thread groupshared prefix sum
+/// (1 atomic per 128 primitives), and emits only active triangles' `SV_VertexID`
+/// triples into `out_comp[32..]` while updating `D3D12_DRAW_INDEXED_ARGUMENTS`
+/// at `out_comp[0..20]`.
+const COMPACT_SOURCE: &str = r#"
+cbuffer CompactArgs : register(b0) {
+    uint max_primitives;
+    uint group_bytes;
+    uint max_compact_indices;
+    uint _pad;
+};
+
+ByteAddressBuffer mesh_out   : register(t0);
+RWByteAddressBuffer out_comp : register(u0);
+
+groupshared uint sh_scan[128];
+groupshared uint sh_base;
+
+[numthreads(128, 1, 1)]
+void main(uint3 gtid : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+    uint total_prims = out_comp.Load(20);
+    uint tri = gtid.x;
+    uint active = 0u;
+    if (tri < total_prims) {
+        uint g = tri / max_primitives;
+        uint p = tri - g * max_primitives;
+        int packed = asint(mesh_out.Load(g * group_bytes + p * 4u));
+        active = (packed >= 0) ? 1u : 0u;
+    }
+    sh_scan[tid] = active;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint offset = 1u; offset < 128u; offset <<= 1) {
+        uint add_val = (tid >= offset) ? sh_scan[tid - offset] : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        sh_scan[tid] += add_val;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid == 127u) {
+        uint total = sh_scan[127];
+        sh_base = 0u;
+        if (total > 0u) {
+            out_comp.InterlockedAdd(0, total * 3u, sh_base);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (active != 0u) {
+        uint local_off = sh_scan[tid] - 1u;
+        uint dst = sh_base + local_off * 3u;
+        if (dst + 3u <= max_compact_indices) {
+            uint v0 = tri * 3u;
+            out_comp.Store3(32u + dst * 4u, uint3(v0, v0 + 1u, v0 + 2u));
+        }
+    }
+}
+"#;
+
 fn create_buffers(h: &Host) -> Option<Buffers> {
     let custom_bytes = std::env::var("LARP_MESH_EMU_MB")
         .ok()
@@ -719,9 +1030,17 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         .chain(OUTPUT_FALLBACK_SIZES.iter().copied())
         .collect();
 
+    let mut compact_size = COMPACT_FALLBACK_SIZES[0];
     for size in candidates {
         let mut made = Vec::with_capacity(RING);
         let mut ok = true;
+        compact_size = if size >= (8 << 20) {
+            COMPACT_FALLBACK_SIZES[0]
+        } else if size >= (4 << 20) {
+            COMPACT_FALLBACK_SIZES[1]
+        } else {
+            COMPACT_FALLBACK_SIZES[2]
+        };
         for idx in 0..RING {
             let Some(output) = h.uav_buffer_now(size) else {
                 ok = false;
@@ -735,12 +1054,17 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                 ok = false;
                 break;
             };
+            let Some(compact) = h.uav_buffer_now(compact_size) else {
+                ok = false;
+                break;
+            };
             // SAFETY: valid GPU buffers.
-            let (output_va, indirect_va, slot_map_va) = unsafe {
+            let (output_va, indirect_va, slot_map_va, compact_va) = unsafe {
                 (
                     output.GetGPUVirtualAddress(),
                     indirect.GetGPUVirtualAddress(),
                     slot_map.GetGPUVirtualAddress(),
+                    compact.GetGPUVirtualAddress(),
                 )
             };
             made.push(Slot {
@@ -751,6 +1075,8 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                 indirect_va,
                 slot_map,
                 slot_map_va,
+                compact,
+                compact_va,
             });
         }
         if ok && made.len() == RING {
@@ -764,14 +1090,19 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
 
     let (prep_root, prep_pso) = create_prep_pipeline(&h.device)?;
     let (prep_fast_root, prep_fast_pso) = create_prep_fast_pipeline(&h.device)?;
+    let (prep_compact_root, prep_compact_pso) = create_prep_compact_pipeline(&h.device)?;
+    let (compact_root, compact_pso) = create_compact_pipeline(&h.device)?;
     let (dummy_srv, dummy_srv_va) = create_dummy_srv(&h.device)?;
     let dispatch_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12)?;
     let draw_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 16)?;
+    let draw_indexed_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 20)?;
 
     tracing::info!(
         output_mb = output_bytes >> 20,
+        compact_kb = compact_size >> 10,
         ring = RING,
         max_group_cap = MAX_GROUP_CAP,
+        compact = compact_enabled(),
         "mesh emulation runtime buffers ready"
     );
 
@@ -779,14 +1110,20 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         slots,
         next: AtomicUsize::new(0),
         output_bytes,
+        compact_bytes: compact_size,
         prep_root,
         prep_pso,
         prep_fast_root,
         prep_fast_pso,
+        prep_compact_root,
+        prep_compact_pso,
+        compact_root,
+        compact_pso,
         dummy_srv,
         dummy_srv_va,
         dispatch_sig,
         draw_sig,
+        draw_indexed_sig,
     })
 }
 
@@ -901,6 +1238,200 @@ fn create_prep_fast_pipeline(
             PREP_FAST_SOURCE.as_ptr().cast(),
             PREP_FAST_SOURCE.len(),
             s!("mesh_emu_prep_fast"),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut compile_err),
+        )
+        .ok()?;
+    }
+    let code = code?;
+    let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: unsafe { code.GetBufferPointer() },
+            BytecodeLength: unsafe { code.GetBufferSize() },
+        },
+        ..Default::default()
+    };
+    let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&pso_desc) }.ok()?;
+    let _ = std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+    Some((root, pso))
+}
+
+fn create_prep_compact_pipeline(
+    device: &ID3D12Device,
+) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 4,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 1,
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let root_desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        ..Default::default()
+    };
+    let mut sig_blob = None;
+    let mut err_blob = None;
+    unsafe {
+        D3D12SerializeRootSignature(
+            &root_desc,
+            D3D_ROOT_SIGNATURE_VERSION_1_0,
+            &mut sig_blob,
+            Some(&mut err_blob),
+        )
+        .ok()?;
+    }
+    let sig_blob = sig_blob?;
+    let sig_slice = unsafe {
+        std::slice::from_raw_parts(
+            sig_blob.GetBufferPointer().cast::<u8>(),
+            sig_blob.GetBufferSize(),
+        )
+    };
+    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, sig_slice) }.ok()?;
+    let mut code = None;
+    let mut compile_err = None;
+    unsafe {
+        D3DCompile(
+            PREP_COMPACT_SOURCE.as_ptr().cast(),
+            PREP_COMPACT_SOURCE.len(),
+            s!("mesh_emu_prep_compact"),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut compile_err),
+        )
+        .ok()?;
+    }
+    let code = code?;
+    let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: unsafe { code.GetBufferPointer() },
+            BytecodeLength: unsafe { code.GetBufferSize() },
+        },
+        ..Default::default()
+    };
+    let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&pso_desc) }.ok()?;
+    let _ = std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+    Some((root, pso))
+}
+
+fn create_compact_pipeline(
+    device: &ID3D12Device,
+) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 4,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let root_desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        ..Default::default()
+    };
+    let mut sig_blob = None;
+    let mut err_blob = None;
+    unsafe {
+        D3D12SerializeRootSignature(
+            &root_desc,
+            D3D_ROOT_SIGNATURE_VERSION_1_0,
+            &mut sig_blob,
+            Some(&mut err_blob),
+        )
+        .ok()?;
+    }
+    let sig_blob = sig_blob?;
+    let sig_slice = unsafe {
+        std::slice::from_raw_parts(
+            sig_blob.GetBufferPointer().cast::<u8>(),
+            sig_blob.GetBufferSize(),
+        )
+    };
+    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, sig_slice) }.ok()?;
+    let mut code = None;
+    let mut compile_err = None;
+    unsafe {
+        D3DCompile(
+            COMPACT_SOURCE.as_ptr().cast(),
+            COMPACT_SOURCE.len(),
+            s!("mesh_emu_compact"),
             None,
             None,
             s!("main"),

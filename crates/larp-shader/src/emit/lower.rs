@@ -2986,6 +2986,12 @@ impl<'a> Lower<'a> {
                 let wave = if x.native.wave64 { 64 } else { 32 };
                 let threads = ms.threads.next_multiple_of(wave);
                 s.threads = Some([threads, 1, 1]);
+                // Explicitly declare DXIL WaveSize so dual-wave GPUs (e.g. AMD
+                // RDNA 1 with min=32, max=64) run the emulated mesh CS at the
+                // exact wave width the console mesh shader expects.
+                if wave == 32 || !host_uses_wave32() {
+                    s.wave_size = Some(wave);
+                }
                 s.inputs.clear();
                 s.outputs.clear();
                 s.prims.clear();
@@ -13135,8 +13141,10 @@ impl<'a> Lower<'a> {
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
+        let is_float = self.s.inputs[id].comp == 9;
         let mode = match eval {
             Eval::Mode(mode) => mode,
+            Eval::Weights { .. } if super::no_barycentrics() && is_float => 2,
             Eval::Weights { .. } => 1,
         };
         let e = &mut self.s.inputs[id];
@@ -15051,20 +15059,31 @@ impl<'a> Lower<'a> {
     fn emit_indices_emu(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
-        let (uav, group_base, flat_lt_prims) = {
-            let v = self
-                .mesh_emu
-                .as_ref()
-                .expect("mesh emu")
-                .vals
-                .as_ref()
-                .expect("mesh emu init");
-            (v.uav, v.group_base, v.flat_lt_prims)
+        let (uav, group_base, flat_lt_prims, max_vertices) = {
+            let m = self.mesh_emu.as_ref().expect("mesh emu");
+            let v = m.vals.as_ref().expect("mesh emu init");
+            (v.uav, v.group_base, v.flat_lt_prims, m.max_vertices)
         };
         let guard = self.combine_guards(guard, flat_lt_prims);
         let flat = self.mesh_thread();
         let at = self.begin_guarded(guard);
         let c = self.cur;
+        // Match hardware `emit_indices`: cull any primitive whose vertex index
+        // exceeds `max_vertices` (using `corner_index_mask()`, so edge-flagged or
+        // out-of-range corners never stretch garbage triangles across shadow maps).
+        let z = self.s.m.i32(0);
+        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+        let mask = self.s.m.i32(super::corner_index_mask());
+        let mv = self.s.m.i32(max_vertices);
+        for k in 0..3u32 {
+            let shift = self.s.m.i32(10 * k);
+            let i = self.s.m.bin(c, Bin::LShr, x, shift);
+            let i = self.s.m.bin(c, Bin::And, i, mask);
+            let past = self.s.m.cmp(c, pred::IUGE, i, mv);
+            culled = self.s.m.bin(c, Bin::Or, culled, past);
+        }
+        let cull_word = self.s.m.i32(0x8000_0000);
+        let packed = self.s.m.select(c, culled, cull_word, x);
         let k2 = self.s.m.i32(2);
         let byte_off = self.s.m.bin(c, Bin::Shl, flat, k2);
         let addr = self.s.m.bin(c, Bin::Add, group_base, byte_off);
@@ -15078,7 +15097,7 @@ impl<'a> Lower<'a> {
             Attr::NoUnwind,
             void,
             140,
-            &[uav, addr, undef, x, undef, undef, undef, mask1, align4],
+            &[uav, addr, undef, packed, undef, undef, undef, mask1, align4],
         );
         self.end_guarded(at, &[]);
         Ok(())

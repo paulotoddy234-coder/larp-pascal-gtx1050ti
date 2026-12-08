@@ -1109,7 +1109,7 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
-    if let Some(list) = host_list(this)
+    if let Some(list) = host_list_raw(this)
         && !barriers.is_null()
     {
         // SAFETY: the title passes `count` barriers.
@@ -1128,6 +1128,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
+            list.flush_mesh_emu();
             list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
@@ -1996,7 +1997,7 @@ extern "system" fn resolve_queries(
         if offset + at.len() as u64 * 8 > size {
             return;
         }
-        if let Some(list) = host_list(this) {
+        if let Some(list) = host_list_raw(this) {
             list.queries().hold(answers);
         }
         for (i, &from) in at.iter().enumerate() {
@@ -2688,7 +2689,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 /// submissions are sent ahead (`crate::host::late`): a submission that
 /// runs at once has nothing in the air for a queue to wait behind.
 fn write_value(this: This, address: u64, what: Written, bytes: usize) {
-    if address != 0 && crate::host::late() && host_list(this).is_some() && waited(address, bytes) {
+    if address != 0 && crate::host::late() && host_list_raw(this).is_some() && waited(address, bytes) {
         crate::queues::write(crate::queues::WRITE_WAITED);
         end_at_write(this, address, what, bytes);
         return;
@@ -2717,7 +2718,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
         return;
     }
-    if let Some(list) = host_list(this) {
+    if let Some(list) = host_list_raw(this) {
         defer_write_on(list, address, what, bytes);
         return;
     }

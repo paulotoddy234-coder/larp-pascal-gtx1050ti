@@ -4896,8 +4896,10 @@ struct Deferred {
     mesh_emu_out_srv: u64,
     mesh_emu_ind_arg: u64,
     mesh_emu_map_srv: u64,
+    mesh_emu_compact_read: u64,
     mesh_emu_batch: Vec<crate::mesh_emu::PendingMeshDraw>,
     mesh_emu_batch_mask: u64,
+    mesh_emu_om_tail: Vec<crate::mesh_emu::OmChange>,
 }
 
 impl Deferred {
@@ -4944,8 +4946,10 @@ impl Deferred {
             mesh_emu_out_srv,
             mesh_emu_ind_arg,
             mesh_emu_map_srv,
+            mesh_emu_compact_read,
             mesh_emu_batch,
             mesh_emu_batch_mask,
+            mesh_emu_om_tail,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
@@ -4976,8 +4980,10 @@ impl Deferred {
         *mesh_emu_out_srv = 0;
         *mesh_emu_ind_arg = 0;
         *mesh_emu_map_srv = 0;
+        *mesh_emu_compact_read = 0;
         mesh_emu_batch.clear();
         *mesh_emu_batch_mask = 0;
+        mesh_emu_om_tail.clear();
     }
 }
 
@@ -12041,21 +12047,40 @@ impl HostList {
         self.closed_side(LEASE_LIST);
     }
 
+    /// Defers a rasterizer/OM state change into the open emulated mesh batch so
+    /// viewport/scissor/stencil/blend/depth-bounds changes never force a flush.
+    /// Returns `false` if no mesh batch is open (caller should emit immediately).
+    pub(crate) fn mesh_emu_defer_om(&self, change: crate::mesh_emu::OmChange) -> bool {
+        if !self.mesh_emu_holding.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut d = self.deferred();
+        if d.mesh_emu_batch.is_empty() {
+            return false;
+        }
+        d.mesh_emu_om_tail.push(change);
+        true
+    }
+
     /// Stash an emulated mesh draw for batched 3-phase processing on
     /// [`HostList::flush_mesh_emu`]. Automatically flushes first if the slot
     /// would collide or the batch reached `RING` items.
-    pub(crate) fn mesh_emu_push(&self, item: crate::mesh_emu::PendingMeshDraw) {
+    pub(crate) fn mesh_emu_push(&self, mut item: crate::mesh_emu::PendingMeshDraw) {
         let bit = 1u64 << item.slot_index;
         let mut d = self.deferred();
         if (d.mesh_emu_batch_mask & bit) != 0 || d.mesh_emu_batch.len() >= crate::mesh_emu::RING {
             let items = std::mem::take(&mut d.mesh_emu_batch);
+            let tail = std::mem::take(&mut d.mesh_emu_om_tail);
             d.mesh_emu_batch_mask = 0;
             drop(d);
-            if !items.is_empty() {
-                crate::mesh_emu::flush_batch(self, &items);
+            if !items.is_empty() || !tail.is_empty() {
+                crate::mesh_emu::flush_batch(self, &items, &tail);
                 self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
             }
             d = self.deferred();
+        }
+        if !d.mesh_emu_om_tail.is_empty() {
+            item.pre_om = std::mem::take(&mut d.mesh_emu_om_tail);
         }
         d.mesh_emu_batch_mask |= bit;
         d.mesh_emu_batch.push(item);
@@ -12073,15 +12098,18 @@ impl HostList {
         if !self.mesh_emu_holding.swap(false, Ordering::Relaxed) {
             return;
         }
-        let items = {
+        let (items, tail) = {
             let mut d = self.deferred();
             d.mesh_emu_batch_mask = 0;
-            std::mem::take(&mut d.mesh_emu_batch)
+            (
+                std::mem::take(&mut d.mesh_emu_batch),
+                std::mem::take(&mut d.mesh_emu_om_tail),
+            )
         };
-        if items.is_empty() {
+        if items.is_empty() && tail.is_empty() {
             return;
         }
-        crate::mesh_emu::flush_batch(self, &items);
+        crate::mesh_emu::flush_batch(self, &items, &tail);
         self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -12127,18 +12155,38 @@ impl HostList {
         }
     }
 
+    /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `compact`
+    /// buffer on this list (`COMMON` on first use, else `INDEX_BUFFER | INDIRECT_ARGUMENT`)
+    /// and marks it as `INDEX_BUFFER | INDIRECT_ARGUMENT`.
+    pub(crate) fn mesh_emu_take_compact(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+        let bit = 1u64 << idx;
+        let mut d = self.deferred();
+        if (d.mesh_emu_compact_read & bit) != 0 {
+            D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            d.mesh_emu_compact_read |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
     /// Transitions all `mesh_emu` buffers touched by this recording back to
     /// `COMMON` in a single batched `ResourceBarrier` call at list close.
     fn mesh_emu_common(&self) {
-        let (out_mask, ind_mask, map_mask) = {
+        let (out_mask, ind_mask, map_mask, compact_mask) = {
             let mut d = self.deferred();
-            let masks = (d.mesh_emu_out_srv, d.mesh_emu_ind_arg, d.mesh_emu_map_srv);
+            let masks = (
+                d.mesh_emu_out_srv,
+                d.mesh_emu_ind_arg,
+                d.mesh_emu_map_srv,
+                d.mesh_emu_compact_read,
+            );
             d.mesh_emu_out_srv = 0;
             d.mesh_emu_ind_arg = 0;
             d.mesh_emu_map_srv = 0;
+            d.mesh_emu_compact_read = 0;
             masks
         };
-        if (out_mask | ind_mask | map_mask) == 0 {
+        if (out_mask | ind_mask | map_mask | compact_mask) == 0 {
             return;
         }
         let Some(bufs) = crate::mesh_emu::buffers() else {
@@ -12166,6 +12214,13 @@ impl HostList {
                 barriers.push((
                     &slot.slot_map,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+            if (compact_mask & bit) != 0 {
+                barriers.push((
+                    &slot.compact,
+                    D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                     D3D12_RESOURCE_STATE_COMMON,
                 ));
             }
@@ -12249,9 +12304,11 @@ impl HostList {
             deferred.clear();
             deferred.mesh_emu_batch.clear();
             deferred.mesh_emu_batch_mask = 0;
+            deferred.mesh_emu_om_tail.clear();
             deferred.mesh_emu_out_srv = 0;
             deferred.mesh_emu_ind_arg = 0;
             deferred.mesh_emu_map_srv = 0;
+            deferred.mesh_emu_compact_read = 0;
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }

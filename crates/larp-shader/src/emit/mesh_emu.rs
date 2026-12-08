@@ -190,18 +190,22 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
     let draw_bb = s.m.new_block();
     s.m.terminate(e, Term::CondBr(culled, cull_bb, draw_bb));
 
-    // Culled primitive: write quiet NaN to SV_Position so the rasterizer drops
-    // the triangle regardless of depth-clip settings, and `undef` to all other
-    // outputs so the GPU compiler skips unnecessary register writes.
-    let undef_f32 = s.m.undef(s.t.f32);
+    // Culled primitive: write a finite, identical off-screen degenerate position
+    // (-2, -2, -2, 1) to SV_Position so every corner lies strictly outside the
+    // clip frustum (x < -w, y < -w, z < 0) with zero screen area. This avoids
+    // NaN rasterizer hangs observed on AMD RDNA 1 (RX 5700 XT) while remaining
+    // guaranteed-culled regardless of DepthClipEnable.
+    let neg_two_f = s.m.f32((-2.0f32).to_bits());
+    let one_f = s.m.f32(1.0f32.to_bits());
+    let zero_f_cull = s.m.f32(0);
     for (id, out) in plan.iter().enumerate() {
         for c in 0..out.sig.cols {
             let (suffix, val) = if out.sig.kind == 3 {
-                (".f32", s.m.f32(0x7FC0_0000))
+                (".f32", if c == 3 { one_f } else { neg_two_f })
             } else if out.sig.comp == 9 {
-                (".f32", undef_f32)
+                (".f32", zero_f_cull)
             } else {
-                (".i32", undef_i32)
+                (".i32", zero_i)
             };
             let id_k = s.m.i32(id as u32);
             let col_k = s.m.i8(c);

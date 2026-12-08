@@ -75,7 +75,7 @@ fn build() -> &'static [u8; 32] {
         // for them then): known once the host is made, as it is now.
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
-            u8::from(larp_shader::emit::mesh_emulation()),
+            if larp_shader::emit::mesh_emulation() { 2 } else { 0 },
             u8::from(larp_shader::emit::no_barycentrics()),
         ]);
         // So are the switches a translation reads: without them here a

@@ -400,6 +400,9 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    /// Cached `(tex_w, tex_h, first_array_slice)` of the current depth target
+    /// when rendering depth-only, for O(1) cascade-selective shadow skipping.
+    depth_shadow_meta: (u32, u32, u32),
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     /// Reused output for the HUD's projected scissors; avoids one Vec allocation per draw.
@@ -2296,6 +2299,7 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            depth_shadow_meta,
             viewports,
             scissors,
             hud_scissors,
@@ -2358,6 +2362,7 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        *depth_shadow_meta = (0, 0, 0);
         viewports.reuse();
         scissors.reuse();
         hud_scissors.reuse();
@@ -2733,13 +2738,27 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        self.depth_shadow_meta = (0, 0, 0);
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            let dsv_desc = record.depth_desc();
+            self.depth_state = depth_state(texture, dsv_desc.as_ref());
+            if self.targets.is_empty() {
+                // SAFETY: live host texture.
+                let td = unsafe { texture.GetDesc() };
+                let first_slice = dsv_desc
+                    .as_ref()
+                    .filter(|d| {
+                        d.ViewDimension
+                            == windows::Win32::Graphics::Direct3D12::D3D12_DSV_DIMENSION_TEXTURE2DARRAY
+                    })
+                    .map_or(0, |d| unsafe { d.Anonymous.Texture2DArray.FirstArraySlice });
+                self.depth_shadow_meta = (td.Width as u32, td.Height, first_slice);
+            }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            Some(host.dsv(texture, dsv_desc.as_ref()))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
@@ -2784,8 +2803,9 @@ impl State {
     }
 
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-        if self.cache_viewports(viewports) {
-            list.flush_mesh_emu();
+        if self.cache_viewports(viewports)
+            && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::Viewports(viewports.to_vec()))
+        {
             crate::draw::viewports(list, viewports);
         }
     }
@@ -2800,8 +2820,9 @@ impl State {
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        if self.cache_scissors(rects) {
-            list.flush_mesh_emu();
+        if self.cache_scissors(rects)
+            && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::Scissors(rects.to_vec()))
+        {
             crate::draw::scissors(list, rects);
         }
     }
@@ -2817,8 +2838,9 @@ impl State {
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        if self.cache_blend_factor(factor) {
-            list.flush_mesh_emu();
+        if self.cache_blend_factor(factor)
+            && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::BlendFactor(factor.copied()))
+        {
             crate::draw::blend_factor(list, factor);
         }
     }
@@ -2832,8 +2854,9 @@ impl State {
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
-        if self.cache_stencil_ref(reference) {
-            list.flush_mesh_emu();
+        if self.cache_stencil_ref(reference)
+            && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::StencilRef(reference))
+        {
             crate::draw::stencil_ref(list, reference);
         }
     }
@@ -2849,8 +2872,9 @@ impl State {
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
-        if self.cache_depth_bounds(min, max) {
-            list.flush_mesh_emu();
+        if self.cache_depth_bounds(min, max)
+            && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::DepthBounds(min, max))
+        {
             crate::draw::depth_bounds(list, min, max);
         }
     }
@@ -3267,6 +3291,7 @@ impl State {
             if same_list {
                 self.host_pipeline = 0;
                 self.host_roots = [0; 2];
+                self.input_index = None;
                 self.sent.begin(false);
                 self.sent.begin(true);
                 if self.topology_set && self.topology != 4 {
@@ -5252,6 +5277,11 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_drop(self.pipeline as This);
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -5316,22 +5346,109 @@ impl State {
         }
     }
 
-    /// Optional performance knob (`LARP_SKIP_SHADOW_MESH=1`): skip emulated
-    /// mesh passes into square depth-only shadow cascades while keeping the
-    /// main 16:9 depth prepass intact.
+    /// Optional performance knob (`LARP_SKIP_SHADOW_MESH`):
+    /// - `0` / unset: keep all emulated shadow mesh draws.
+    /// - `1` / `all`: skip all emulated mesh passes into square depth-only shadow targets.
+    /// - `far` / `smart` (or `keep=N`): keep near cascades `0..N` (default `N=2`, i.e.
+    ///   character/vehicle/nearby shadows) and skip distant cascades `>= N`.
     fn is_shadow_mesh_pass(&self) -> bool {
-        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*SKIP.get_or_init(|| {
-            std::env::var_os("LARP_SKIP_SHADOW_MESH").is_some_and(|v| v == "1")
-        }) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Policy {
+            KeepAll,
+            SkipAll,
+            KeepNear(u32),
+        }
+        static POLICY: std::sync::OnceLock<Policy> = std::sync::OnceLock::new();
+        let policy = *POLICY.get_or_init(|| {
+            let Some(raw) = std::env::var("LARP_SKIP_SHADOW_MESH").ok() else {
+                return Policy::KeepAll;
+            };
+            let v = raw.trim().to_ascii_lowercase();
+            match v.as_str() {
+                "" | "0" | "off" | "false" | "none" => Policy::KeepAll,
+                "1" | "all" | "true" | "on" => Policy::SkipAll,
+                "far" | "near" | "smart" => Policy::KeepNear(2),
+                _ => {
+                    if let Some(n) = v
+                        .strip_prefix("keep=")
+                        .or_else(|| v.strip_prefix("near="))
+                        .and_then(|s| s.parse::<u32>().ok())
+                    {
+                        if n == 0 {
+                            Policy::SkipAll
+                        } else {
+                            Policy::KeepNear(n)
+                        }
+                    } else {
+                        Policy::KeepAll
+                    }
+                }
+            }
+        });
+        if policy == Policy::KeepAll {
             return false;
         }
-        self.target_handles.iter().all(|&t| t == 0)
-            && self.depth_handle != 0
-            && self
-                .viewports
-                .first()
-                .is_some_and(|v| v.Width > 0.0 && v.Width == v.Height)
+        if !self.target_handles.iter().all(|&t| t == 0) || self.depth_handle == 0 {
+            return false;
+        }
+        let Some(vp) = self.viewports.first() else {
+            return false;
+        };
+        if !(vp.Width > 0.0 && vp.Width == vp.Height) {
+            return false;
+        }
+        let (tex_w, tex_h, first_slice) = self.depth_shadow_meta;
+        let cascade_idx = if first_slice > 0 {
+            first_slice
+        } else if tex_w > 0
+            && tex_h > 0
+            && (tex_w as f32 > vp.Width + 0.5 || tex_h as f32 > vp.Height + 0.5)
+        {
+            let cols = ((tex_w as f32 / vp.Width).round() as u32).max(1);
+            let col = (vp.TopLeftX / vp.Width).round().max(0.0) as u32;
+            let row = (vp.TopLeftY / vp.Height).round().max(0.0) as u32;
+            row.saturating_mul(cols).saturating_add(col)
+        } else {
+            0
+        };
+        let skip = match policy {
+            Policy::KeepAll => false,
+            Policy::SkipAll => true,
+            Policy::KeepNear(keep) => cascade_idx >= keep,
+        };
+        // One-time diagnostic summary so we can verify exact cascade layout in logs.
+        static DIAG_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !DIAG_DONE.load(Ordering::Relaxed) {
+            static DIAG_LOCK: std::sync::Mutex<(u64, std::collections::BTreeMap<(u32, u32, u32, u32, u32, u32), (u64, u64)>)> =
+                std::sync::Mutex::new((0, std::collections::BTreeMap::new()));
+            if let Ok(mut g) = DIAG_LOCK.try_lock() {
+                g.0 += 1;
+                let key = (
+                    tex_w,
+                    tex_h,
+                    first_slice,
+                    vp.TopLeftX.round().max(0.0) as u32,
+                    vp.TopLeftY.round().max(0.0) as u32,
+                    vp.Width.round().max(0.0) as u32,
+                );
+                let entry = g.1.entry(key).or_insert((0, 0));
+                entry.0 += 1;
+                if skip {
+                    entry.1 += 1;
+                }
+                if g.0 >= 40_000 && !DIAG_DONE.swap(true, Ordering::Relaxed) {
+                    let mut parts = Vec::new();
+                    for ((tw, th, sl, vx, vy, vw), (tot, sk)) in &g.1 {
+                        parts.push(format!(
+                            "tex={tw}x{th}[s{sl}] vp=({vx},{vy},{vw}x{vw}): {sk}/{tot} skipped"
+                        ));
+                    }
+                    tracing::warn!("shadow_mesh_policy summary (first 40k draws): {}", parts.join("; "));
+                    g.1.clear();
+                }
+            }
+        }
+        skip
     }
 
     /// Ensures shader-visible descriptor heaps are bound on `list` before
@@ -5572,6 +5689,7 @@ impl State {
                     args_off: 0,
                     cap,
                     max_primitives: emu.info.max_primitives,
+                    group_bytes: emu.info.group_bytes(),
                     cs_pso: emu.cs_pso.clone(),
                     cs_root: emu.cs_root.clone(),
                     cs_uav_param: emu.cs_uav_param,
@@ -5582,6 +5700,7 @@ impl State {
                     gfx_root: p.root.clone(),
                     gfx_srv_param: emu.gfx_srv_param,
                     gfx_bindings,
+                    pre_om: Vec::new(),
                 });
             } else {
                 let mut base = 0u32;
@@ -5596,6 +5715,7 @@ impl State {
                         args_off: 0,
                         cap,
                         max_primitives: emu.info.max_primitives,
+                        group_bytes: emu.info.group_bytes(),
                         cs_pso: emu.cs_pso.clone(),
                         cs_root: emu.cs_root.clone(),
                         cs_uav_param: emu.cs_uav_param,
@@ -5606,6 +5726,7 @@ impl State {
                         gfx_root: p.root.clone(),
                         gfx_srv_param: emu.gfx_srv_param,
                         gfx_bindings: gfx_bindings.clone(),
+                        pre_om: Vec::new(),
                     });
                     base += count;
                 }
@@ -5757,6 +5878,7 @@ impl State {
                 args_off,
                 cap,
                 max_primitives: emu.info.max_primitives,
+                group_bytes: emu.info.group_bytes(),
                 cs_pso: emu.cs_pso.clone(),
                 cs_root: emu.cs_root.clone(),
                 cs_uav_param: emu.cs_uav_param,
@@ -5767,6 +5889,7 @@ impl State {
                 gfx_root: p.root.clone(),
                 gfx_srv_param: emu.gfx_srv_param,
                 gfx_bindings,
+                pre_om: Vec::new(),
             });
             crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -7858,6 +7981,14 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+                && crate::ambient::on(role)
+                && self.ambient(list, p, role)
+            {
+                self.host_roots[1] = 0;
+                self.host_pipeline = 0;
+                self.sent.begin(true);
+            }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
