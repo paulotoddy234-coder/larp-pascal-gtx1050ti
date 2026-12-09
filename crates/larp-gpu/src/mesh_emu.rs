@@ -105,13 +105,15 @@ pub(crate) struct Slot {
     pub(crate) indirect_va: u64,
     pub(crate) slot_map: ID3D12Resource,
     pub(crate) slot_map_va: u64,
-    pub(crate) compact: ID3D12Resource,
+    /// Optional compacted index buffer; omitted when `LARP_MESH_EMU_COMPACT=0`
+    /// so low-VRAM cards save up to 128 MiB of unused GPU memory.
+    pub(crate) compact: Option<ID3D12Resource>,
     pub(crate) compact_va: u64,
 }
 
 /// Shared host-side resources for emulated mesh shader execution.
 pub(crate) struct Buffers {
-    pub(crate) slots: [Slot; RING],
+    pub(crate) slots: Vec<Slot>,
     pub(crate) next: AtomicUsize,
     pub(crate) output_bytes: u64,
     pub(crate) compact_bytes: u64,
@@ -322,10 +324,47 @@ pub(crate) fn batch_enabled() -> bool {
 
 /// Returns whether GPU primitive stream compaction (`COMPACT` -> `DrawIndexedInstanced`)
 /// is enabled (default: off on Volta because its 2 extra barriers add WFI drain latency;
-/// set `LARP_MESH_EMU_COMPACT=1` to enable).
+/// set `LARP_MESH_EMU_COMPACT=1` to enable, or `=0` to also skip allocating compact buffers).
 pub(crate) fn compact_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_MESH_EMU_COMPACT").is_some_and(|v| v == "1"))
+}
+
+/// Parses `LARP_MESH_EMU_COMPACT` to decide whether per-slot compact buffers
+/// should be allocated. Unset preserves default behavior (allocated); explicit
+/// `"0"` skips allocating them to save up to 128 MiB on low-VRAM cards.
+pub(crate) fn parse_alloc_compact(raw: Option<&str>) -> bool {
+    !matches!(raw.map(str::trim), Some("0"))
+}
+
+fn alloc_compact_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_alloc_compact(std::env::var("LARP_MESH_EMU_COMPACT").ok().as_deref()))
+}
+
+/// Minimum ring slot count selectable via `LARP_MESH_EMU_SLOTS`.
+const MIN_RING_SLOTS: usize = 4;
+
+/// Parses `LARP_MESH_EMU_SLOTS` (`4..=RING`). Unset or invalid keeps `RING`.
+pub(crate) fn parse_ring_slots(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| (MIN_RING_SLOTS..=RING).contains(&n))
+        .unwrap_or(RING)
+}
+
+/// Active ring slot count for emulated mesh draws (`RING` by default, or
+/// lowered via `LARP_MESH_EMU_SLOTS` to cut per-slot VRAM usage).
+pub(crate) fn active_ring_slots() -> usize {
+    static SLOTS: OnceLock<usize> = OnceLock::new();
+    *SLOTS.get_or_init(|| parse_ring_slots(std::env::var("LARP_MESH_EMU_SLOTS").ok().as_deref()))
+}
+
+/// Parses `LARP_MESH_EMU_MB` (`1..=1024` MiB per slot). Unset or invalid
+/// returns `None` so `OUTPUT_FALLBACK_SIZES` (starting at 8 MiB) applies.
+pub(crate) fn parse_output_mb(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| (1..=1024).contains(&mb))
+        .map(|mb| mb << 20)
 }
 
 /// Flushes a batch of up to `RING` deferred emulated mesh draws in batched GPU phases:
@@ -351,7 +390,7 @@ pub(crate) fn flush_batch(
     };
     let l = &list.list;
     let has_indirect = items.iter().any(|item| item.direct_groups == 0);
-    let use_compact = compact_enabled();
+    let use_compact = compact_enabled() && bufs.compact_bytes >= COMPACT_IB_OFFSET;
 
     // Card time by phase (`LARP_CARD_TIMES`): what the emulation costs apart
     // from the title's culling work before it.
@@ -380,9 +419,12 @@ pub(crate) fn flush_batch(
                 }
             }
             let comp_before = list.mesh_emu_take_compact(item.slot_index);
-            if comp_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_prep_uav < RING * 2 {
+            if comp_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                && n_prep_uav < RING * 2
+                && let Some(compact) = slot.compact.as_ref()
+            {
                 to_prep_uav[n_prep_uav] = Some((
-                    &slot.compact,
+                    compact,
                     comp_before,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 ));
@@ -616,9 +658,11 @@ pub(crate) fn flush_batch(
         let mut n_comp = 0usize;
         for item in items {
             let slot = bufs.slot(item.slot_index);
-            if n_comp < RING {
+            if n_comp < RING
+                && let Some(compact) = slot.compact.as_ref()
+            {
                 to_comp_read[n_comp] = Some((
-                    &slot.compact,
+                    compact,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     COMPACT_READ_STATE,
                 ));
@@ -632,7 +676,7 @@ pub(crate) fn flush_batch(
     crate::cardzones::own(list, "layer: mesh emu 4, unpack draws");
     let mut cur_gfx_root = 0usize;
     let mut cur_gfx_pso = 0usize;
-    let ib_bytes = (bufs.compact_bytes - COMPACT_IB_OFFSET) as u32;
+    let ib_bytes = bufs.compact_bytes.saturating_sub(COMPACT_IB_OFFSET) as u32;
     unsafe {
         l.IASetPrimitiveTopology(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
@@ -666,7 +710,7 @@ pub(crate) fn flush_batch(
                 }
             }
             l.SetGraphicsRootShaderResourceView(item.gfx_srv_param, slot.output_va);
-            if use_compact {
+            if use_compact && let Some(compact) = slot.compact.as_ref() {
                 let ibv = D3D12_INDEX_BUFFER_VIEW {
                     BufferLocation: slot.compact_va + COMPACT_IB_OFFSET,
                     SizeInBytes: ib_bytes,
@@ -676,7 +720,7 @@ pub(crate) fn flush_batch(
                 l.ExecuteIndirect(
                     &bufs.draw_indexed_sig,
                     1,
-                    &slot.compact,
+                    compact,
                     0,
                     None,
                     0,
@@ -1018,11 +1062,9 @@ void main(uint3 gtid : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
 "#;
 
 fn create_buffers(h: &Host) -> Option<Buffers> {
-    let custom_bytes = std::env::var("LARP_MESH_EMU_MB")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&mb| mb >= 8 && mb <= 1024)
-        .map(|mb| mb << 20);
+    let ring_slots = active_ring_slots();
+    let alloc_compact = alloc_compact_enabled();
+    let custom_bytes = parse_output_mb(std::env::var("LARP_MESH_EMU_MB").ok().as_deref());
 
     let mut chosen = None;
     let candidates: Vec<u64> = custom_bytes
@@ -1030,18 +1072,20 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         .chain(OUTPUT_FALLBACK_SIZES.iter().copied())
         .collect();
 
-    let mut compact_size = COMPACT_FALLBACK_SIZES[0];
+    let mut compact_size = if alloc_compact { COMPACT_FALLBACK_SIZES[0] } else { 0 };
     for size in candidates {
-        let mut made = Vec::with_capacity(RING);
+        let mut made = Vec::with_capacity(ring_slots);
         let mut ok = true;
-        compact_size = if size >= (8 << 20) {
+        compact_size = if !alloc_compact {
+            0
+        } else if size >= (8 << 20) {
             COMPACT_FALLBACK_SIZES[0]
         } else if size >= (4 << 20) {
             COMPACT_FALLBACK_SIZES[1]
         } else {
             COMPACT_FALLBACK_SIZES[2]
         };
-        for idx in 0..RING {
+        for idx in 0..ring_slots {
             let Some(output) = h.uav_buffer_now(size) else {
                 ok = false;
                 break;
@@ -1054,9 +1098,14 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                 ok = false;
                 break;
             };
-            let Some(compact) = h.uav_buffer_now(compact_size) else {
-                ok = false;
-                break;
+            let compact = if alloc_compact {
+                let Some(buf) = h.uav_buffer_now(compact_size) else {
+                    ok = false;
+                    break;
+                };
+                Some(buf)
+            } else {
+                None
             };
             // SAFETY: valid GPU buffers.
             let (output_va, indirect_va, slot_map_va, compact_va) = unsafe {
@@ -1064,7 +1113,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                     output.GetGPUVirtualAddress(),
                     indirect.GetGPUVirtualAddress(),
                     slot_map.GetGPUVirtualAddress(),
-                    compact.GetGPUVirtualAddress(),
+                    compact.as_ref().map_or(0, |b| b.GetGPUVirtualAddress()),
                 )
             };
             made.push(Slot {
@@ -1079,14 +1128,13 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                 compact_va,
             });
         }
-        if ok && made.len() == RING {
+        if ok && made.len() == ring_slots {
             chosen = Some((size, made));
             break;
         }
     }
 
-    let (output_bytes, slots_vec) = chosen?;
-    let slots: [Slot; RING] = slots_vec.try_into().ok()?;
+    let (output_bytes, slots) = chosen?;
 
     let (prep_root, prep_pso) = create_prep_pipeline(&h.device)?;
     let (prep_fast_root, prep_fast_pso) = create_prep_fast_pipeline(&h.device)?;
@@ -1100,9 +1148,10 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     tracing::info!(
         output_mb = output_bytes >> 20,
         compact_kb = compact_size >> 10,
-        ring = RING,
+        ring = ring_slots,
         max_group_cap = MAX_GROUP_CAP,
         compact = compact_enabled(),
+        compact_alloc = alloc_compact,
         "mesh emulation runtime buffers ready"
     );
 
@@ -1912,6 +1961,33 @@ mod tests {
         }
         h.log_messages();
         eprintln!("LARP V100 E2E mesh_emu D3D12 debug test (128 mixed draws + unpack_vs PSO): PASSED!");
+    }
+
+    #[test]
+    fn mesh_emu_vram_flag_parsers_keep_defaults_when_unset() {
+        assert_eq!(parse_ring_slots(None), RING);
+        assert_eq!(parse_ring_slots(Some("")), RING);
+        assert_eq!(parse_ring_slots(Some("0")), RING);
+        assert_eq!(parse_ring_slots(Some("3")), RING);
+        assert_eq!(parse_ring_slots(Some("65")), RING);
+        assert_eq!(parse_ring_slots(Some("4")), 4);
+        assert_eq!(parse_ring_slots(Some("16")), 16);
+        assert_eq!(parse_ring_slots(Some("32")), 32);
+        assert_eq!(parse_ring_slots(Some(" 64 ")), 64);
+
+        assert_eq!(parse_output_mb(None), None);
+        assert_eq!(parse_output_mb(Some("0")), None);
+        assert_eq!(parse_output_mb(Some("1025")), None);
+        assert_eq!(parse_output_mb(Some("1")), Some(1 << 20));
+        assert_eq!(parse_output_mb(Some("2")), Some(2 << 20));
+        assert_eq!(parse_output_mb(Some("4")), Some(4 << 20));
+        assert_eq!(parse_output_mb(Some("8")), Some(8 << 20));
+
+        assert!(parse_alloc_compact(None));
+        assert!(parse_alloc_compact(Some("1")));
+        assert!(parse_alloc_compact(Some("")));
+        assert!(!parse_alloc_compact(Some("0")));
+        assert!(!parse_alloc_compact(Some(" 0 ")));
     }
 }
 

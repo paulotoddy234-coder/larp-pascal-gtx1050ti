@@ -12073,7 +12073,9 @@ impl HostList {
     pub(crate) fn mesh_emu_push(&self, mut item: crate::mesh_emu::PendingMeshDraw) {
         let bit = 1u64 << item.slot_index;
         let mut d = self.deferred();
-        if (d.mesh_emu_batch_mask & bit) != 0 || d.mesh_emu_batch.len() >= crate::mesh_emu::RING {
+        if (d.mesh_emu_batch_mask & bit) != 0
+            || d.mesh_emu_batch.len() >= crate::mesh_emu::active_ring_slots()
+        {
             let items = std::mem::take(&mut d.mesh_emu_batch);
             let tail = std::mem::take(&mut d.mesh_emu_om_tail);
             d.mesh_emu_batch_mask = 0;
@@ -12222,9 +12224,11 @@ impl HostList {
                     D3D12_RESOURCE_STATE_COMMON,
                 ));
             }
-            if (compact_mask & bit) != 0 {
+            if (compact_mask & bit) != 0
+                && let Some(compact) = slot.compact.as_ref()
+            {
                 barriers.push((
-                    &slot.compact,
+                    compact,
                     D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                     D3D12_RESOURCE_STATE_COMMON,
                 ));
@@ -19907,5 +19911,29 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod vram_flag_tests {
+    #[test]
+    fn opt_in_vram_flags_default_to_unchanged_sizes() {
+        assert_eq!(crate::mesh_emu::parse_ring_slots(None), crate::mesh_emu::RING);
+        assert_eq!(crate::mesh_emu::parse_ring_slots(Some("16")), 16);
+        assert_eq!(crate::mesh_emu::parse_output_mb(None), None);
+        assert_eq!(crate::mesh_emu::parse_output_mb(Some("4")), Some(4 << 20));
+        assert!(crate::mesh_emu::parse_alloc_compact(None));
+        assert!(!crate::mesh_emu::parse_alloc_compact(Some("0")));
+
+        assert_eq!(crate::heaps::parse_card_heap_bytes(None), 128 << 20);
+        assert_eq!(crate::heaps::parse_card_heap_bytes(Some("16")), 16 << 20);
+        assert_eq!(crate::heaps::most_bytes_for(16 << 20), 16 << 20);
+
+        assert_eq!(crate::ownedslab::parse_slack_bytes(None), 64 << 20);
+        assert_eq!(crate::ownedslab::parse_slack_bytes(Some("0")), 0);
+        assert!(!crate::ownedslab::may_grow_with(1 << 20, 16 << 20, 64 << 10, 0));
+
+        assert_eq!(crate::texheap::parse_block_bytes(None), crate::texheap::BLOCK);
+        assert_eq!(crate::texheap::parse_block_bytes(Some("16")), 16 << 20);
     }
 }

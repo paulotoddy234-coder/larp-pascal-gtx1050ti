@@ -27,7 +27,7 @@
 //! and the heap being filled; a committed buffer each kept the bytes alive.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
@@ -42,6 +42,30 @@ const LARGEST: u64 = 1 << 20;
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
+
+/// Parses `LARP_OWNED_SLAB_SLACK_MB` (`0..=64` MiB). Unset or invalid keeps
+/// the default [`SLACK`] so behavior is unchanged without the flag.
+pub(crate) fn parse_slack_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb <= (SLACK >> 20))
+        .map_or(SLACK, |mb| mb << 20)
+}
+
+/// Active dead-slab slack limit in bytes (`SLACK` by default, or reduced via
+/// `LARP_OWNED_SLAB_SLACK_MB` on low-VRAM cards).
+fn slack_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let bytes = parse_slack_bytes(std::env::var("LARP_OWNED_SLAB_SLACK_MB").ok().as_deref());
+        if bytes != SLACK {
+            tracing::info!(
+                slack_mb = bytes >> 20,
+                "ownedslab: dead-slab slack set via LARP_OWNED_SLAB_SLACK_MB"
+            );
+        }
+        bytes
+    })
+}
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -91,13 +115,20 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
-/// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
+/// `live` bytes of copies alive, `kept` bytes of heaps kept, and extra slack
+/// `slack`.
+pub(crate) fn may_grow_with(live: u64, kept: u64, size: u64, slack: u64) -> bool {
     kept.saturating_add(HEAP)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
-            .saturating_add(SLACK)
+            .saturating_add(slack)
+}
+
+/// Whether one more heap may be made for a copy of `size` bytes, with
+/// `live` bytes of copies alive and `kept` bytes of heaps kept.
+fn may_grow(live: u64, kept: u64, size: u64) -> bool {
+    may_grow_with(live, kept, size, slack_bytes())
 }
 
 /// The heap placed in now, and its next free offset.
@@ -324,5 +355,23 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    #[test]
+    fn slack_parser_and_tighter_slack_bound_work() {
+        assert_eq!(parse_slack_bytes(None), SLACK);
+        assert_eq!(parse_slack_bytes(Some("")), SLACK);
+        assert_eq!(parse_slack_bytes(Some("65")), SLACK);
+        assert_eq!(parse_slack_bytes(Some("0")), 0);
+        assert_eq!(parse_slack_bytes(Some("16")), 16 << 20);
+        assert_eq!(parse_slack_bytes(Some(" 64 ")), SLACK);
+
+        // With 1 MiB live and 16 MiB already kept, default 64 MiB slack allows another
+        // 16 MiB heap, while 0 slack refuses it so the copy falls back to a committed buffer.
+        let live = 1 << 20;
+        let kept = HEAP;
+        let size = ALIGN;
+        assert!(may_grow_with(live, kept, size, SLACK));
+        assert!(!may_grow_with(live, kept, size, 0));
     }
 }

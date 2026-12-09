@@ -60,8 +60,48 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
+/// Minimum `Kind::Card` heap size selectable via `LARP_CARD_HEAP_MB` (fits a
+/// 4 MiB `crate::sparse` geometry chunk).
+const CARD_HEAP_MIN_MB: u64 = 4;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
+
+/// Parses `LARP_CARD_HEAP_MB` (`4..=128` MiB). Unset or invalid keeps [`HEAP`]
+/// so default behavior is unchanged; smaller values reduce VRAM tail and spare
+/// heap overhead on low-VRAM cards.
+pub(crate) fn parse_card_heap_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| (CARD_HEAP_MIN_MB..=(HEAP >> 20)).contains(&mb))
+        .map_or(HEAP, |mb| mb << 20)
+}
+
+/// Active heap block size for [`Kind::Card`] heaps (`HEAP` by default, or
+/// lowered via `LARP_CARD_HEAP_MB`).
+fn card_heap_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let bytes = parse_card_heap_bytes(std::env::var("LARP_CARD_HEAP_MB").ok().as_deref());
+        if bytes != HEAP {
+            tracing::info!(
+                card_heap_mb = bytes >> 20,
+                "heaps: card heap block size set via LARP_CARD_HEAP_MB"
+            );
+        }
+        bytes
+    })
+}
+
+fn heap_bytes(kind: Kind) -> u64 {
+    if kind == Kind::Card { card_heap_bytes() } else { HEAP }
+}
+
+pub(crate) fn most_bytes_for(heap_size: u64) -> u64 {
+    MOST.min(heap_size)
+}
+
+fn most_bytes(kind: Kind) -> u64 {
+    most_bytes_for(heap_bytes(kind))
+}
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,6 +127,8 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
+    /// Total capacity of this heap in bytes.
+    size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -95,7 +137,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.size
     }
 }
 
@@ -166,8 +208,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let heap_size = heap_bytes(kind);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_size,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -194,8 +237,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", heap_size);
+    crate::hostmem::heap_of_pieces(kind.place(), heap_size);
     crate::residency::set_heap(
         device,
         &heap,
@@ -203,10 +246,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if heap_size > len {
+        free.insert(len, heap_size - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), size: heap_size, free, free_bytes: heap_size - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -259,7 +302,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -341,7 +384,7 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > most_bytes(kind) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -444,7 +487,7 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    if len == 0 || !len.is_multiple_of(STEP) || len > most_bytes(kind) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -463,4 +506,28 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_heap_mb_parser_keeps_default_and_fits_sparse_chunks() {
+        assert_eq!(parse_card_heap_bytes(None), HEAP);
+        assert_eq!(parse_card_heap_bytes(Some("")), HEAP);
+        assert_eq!(parse_card_heap_bytes(Some("0")), HEAP);
+        assert_eq!(parse_card_heap_bytes(Some("3")), HEAP);
+        assert_eq!(parse_card_heap_bytes(Some("129")), HEAP);
+        assert_eq!(parse_card_heap_bytes(Some("4")), 4 << 20);
+        assert_eq!(parse_card_heap_bytes(Some("16")), 16 << 20);
+        assert_eq!(parse_card_heap_bytes(Some(" 32 ")), 32 << 20);
+        assert_eq!(parse_card_heap_bytes(Some("128")), HEAP);
+
+        // Even at the minimum 4 MiB card heap, 4 MiB sparse geometry chunks still fit.
+        assert_eq!(most_bytes_for(4 << 20), 4 << 20);
+        assert_eq!(most_bytes_for(16 << 20), 16 << 20);
+        assert_eq!(most_bytes_for(64 << 20), MOST);
+        assert_eq!(most_bytes_for(HEAP), MOST);
+    }
 }

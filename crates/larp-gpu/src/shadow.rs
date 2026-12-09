@@ -253,6 +253,31 @@ const CARD_LEAST: u64 = 1 << 20;
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
 
+/// Parses `LARP_SHADOW_CARD_MAX_MB` (`0..=1024` MiB). Unset or invalid keeps
+/// [`CARD_MOST`] so default behavior is unchanged; `"0"` keeps mirrored title
+/// buffers in PC shared memory to save VRAM on small cards.
+fn parse_card_most(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb <= (CARD_MOST >> 20))
+        .map_or(CARD_MOST, |mb| mb << 20)
+}
+
+/// Active VRAM cap for mirrored title buffer copies (`CARD_MOST` by default,
+/// or lowered via `LARP_SHADOW_CARD_MAX_MB`).
+fn card_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let bytes = parse_card_most(std::env::var("LARP_SHADOW_CARD_MAX_MB").ok().as_deref());
+        if bytes != CARD_MOST {
+            tracing::info!(
+                max_mb = bytes >> 20,
+                "shadow: card-side mirrored buffer cap set via LARP_SHADOW_CARD_MAX_MB"
+            );
+        }
+        bytes
+    })
+}
+
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -289,8 +314,8 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
-    if size < least || size >= 1 << 30 {
+    let (least, most) = (CARD_LEAST, card_most());
+    if most == 0 || size < least || size >= 1 << 30 {
         return None;
     }
     let host = host()?;
@@ -5222,5 +5247,17 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+
+    #[test]
+    fn card_most_parser_keeps_default_and_accepts_zero_or_cap() {
+        use super::{CARD_MOST, parse_card_most};
+        assert_eq!(parse_card_most(None), CARD_MOST);
+        assert_eq!(parse_card_most(Some("")), CARD_MOST);
+        assert_eq!(parse_card_most(Some("abc")), CARD_MOST);
+        assert_eq!(parse_card_most(Some("1025")), CARD_MOST);
+        assert_eq!(parse_card_most(Some("0")), 0);
+        assert_eq!(parse_card_most(Some("128")), 128 << 20);
+        assert_eq!(parse_card_most(Some(" 1024 ")), CARD_MOST);
     }
 }
