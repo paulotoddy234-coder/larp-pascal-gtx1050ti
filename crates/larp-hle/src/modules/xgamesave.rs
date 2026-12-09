@@ -19,10 +19,13 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::cell::Cell;
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::Duration;
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -71,8 +74,148 @@ const READABLE: usize = 100;
 /// Every save operation, so none sees another's half-made version.
 static SAVES: Mutex<()> = Mutex::new(());
 
+/// Monotonic sequence number for unique staging (`.new`) and deletion (`.gone`)
+/// directory names so a temporarily locked leftover never blocks a new save or
+/// delete on Windows.
+static UNIQUE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Backoff delays (ms) for transient Windows filesystem locks (antivirus
+/// real-time scanner, search indexer, delete-pending directories).
+const RETRY_DELAYS_MS: &[u64] = &[5, 10, 20, 40, 80, 160, 250];
+
+thread_local! {
+    /// True while executing on `SAVE_WORKER`. Prevents deadlock if an
+    /// `Immediate`-mode completion callback synchronously starts another async
+    /// save operation and waits on it.
+    static IN_SAVE_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+type SaveJob = Box<dyn FnOnce() + Send>;
+
+/// Single dedicated FIFO worker thread for asynchronous save operations.
+///
+/// Running disk I/O off the calling thread prevents blocking the title on slow
+/// `sync_all` calls under heavy paging and ensures completion callbacks do not
+/// fire synchronously before the initiating `*Async` call returns, while a
+/// single FIFO queue preserves strict ordering of consecutive operations on
+/// the same container.
+fn save_worker() -> &'static Mutex<mpsc::Sender<SaveJob>> {
+    static WORKER: OnceLock<Mutex<mpsc::Sender<SaveJob>>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<SaveJob>();
+        std::thread::Builder::new()
+            .name("xgamesave: worker".into())
+            .spawn(move || {
+                larp_tracy::thread_name("xgamesave: worker");
+                super::placement::title_thread();
+                IN_SAVE_WORKER.with(|flag| flag.set(true));
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            })
+            .expect("spawn xgamesave worker thread");
+        Mutex::new(tx)
+    })
+}
+
+fn schedule_save_async(
+    block: *mut AsyncBlock,
+    identity: *const c_void,
+    work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
+) -> HRESULT {
+    let reentrant = IN_SAVE_WORKER.with(Cell::get);
+    if reentrant {
+        // Re-entered from an Immediate completion callback on `SAVE_WORKER`:
+        // run on a separate thread so waiting on the nested block cannot
+        // deadlock `SAVE_WORKER`.
+        return xasync::pending_with(block, identity, work);
+    }
+    xasync::pending_with_scheduler(block, identity, work, |job| {
+        let tx = save_worker().lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(mpsc::SendError(job)) = tx.send(job) {
+            drop(tx);
+            std::thread::spawn(move || {
+                super::placement::title_thread();
+                job();
+            });
+        }
+    })
+}
+
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_transient_io_error(e: &std::io::Error, allow_dir_not_empty: bool) -> bool {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32),
+        // ERROR_LOCK_VIOLATION (33), ERROR_DIR_NOT_EMPTY (145),
+        // ERROR_DELETE_PENDING (303), ERROR_USER_MAPPED_FILE (1224).
+        if let Some(code) = e.raw_os_error() {
+            return matches!(code, 5 | 32 | 33 | 303 | 1224)
+                || (allow_dir_not_empty && code == 145);
+        }
+    }
+    let _ = allow_dir_not_empty;
+    false
+}
+
+/// Retries a filesystem operation on transient Windows lock/scanner errors
+/// (e.g. Defender holding a newly written file during directory rename).
+fn retry_io<T>(
+    op: &str,
+    path: &Path,
+    allow_dir_not_empty: bool,
+    mut f: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut attempt = 0usize;
+    loop {
+        match f() {
+            Ok(value) => {
+                if attempt > 0 {
+                    tracing::warn!(
+                        op,
+                        path = %path.display(),
+                        attempts = attempt + 1,
+                        "game save: filesystem op succeeded after transient retry"
+                    );
+                }
+                return Ok(value);
+            }
+            Err(e) if attempt < RETRY_DELAYS_MS.len() && is_transient_io_error(&e, allow_dir_not_empty) => {
+                let delay = RETRY_DELAYS_MS[attempt];
+                if attempt == 0 {
+                    tracing::warn!(
+                        op,
+                        path = %path.display(),
+                        raw_os_error = ?e.raw_os_error(),
+                        %e,
+                        delay_ms = delay,
+                        "game save: transient filesystem error, retrying"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(delay));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn hr_hex(hr: HRESULT) -> u32 {
+    hr as u32
+}
+
+fn is_staging_dir(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".new") else {
+        return false;
+    };
+    let base = stem.split_once('.').map_or(stem, |(b, _)| b);
+    version_number(base).is_some()
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -133,14 +276,17 @@ fn valid_container(name: &str) -> bool {
 }
 
 /// A committed version of a container.
+#[derive(Debug)]
 struct Version {
     dir: PathBuf,
     /// Includes occupied newer numbers whose version could not be read.
     highest: u64,
     name: String,
     display: String,
-    /// Blob names; blob `i` is the file `i`.
-    blobs: Vec<String>,
+    /// Blob names and file sizes; blob `i` is the file `i`.
+    blobs: Vec<(String, u64)>,
+    /// Manifest modification timestamp (seconds since UNIX epoch), or 0.
+    modified: i64,
 }
 
 impl Version {
@@ -148,10 +294,8 @@ impl Version {
         self.dir.join(i.to_string())
     }
 
-    fn sizes(&self) -> Vec<(String, u64)> {
-        let size = |i| std::fs::metadata(self.blob(i)).map_or(0, |m| m.len());
-        let blobs = self.blobs.iter().enumerate();
-        blobs.map(|(i, n)| (n.clone(), size(i))).collect()
+    fn total_bytes(&self) -> u64 {
+        self.blobs.iter().map(|(_, size)| *size).sum()
     }
 }
 
@@ -191,47 +335,100 @@ fn version_number(name: &str) -> Option<u64> {
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
-    for entry in std::fs::read_dir(dir)? {
+    let entries = retry_io("read_dir", dir, false, || std::fs::read_dir(dir))?;
+    for entry in entries {
         let entry = entry?;
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if let Some(n) = version_number(&file) {
             highest = highest.max(n);
-            if entry.file_type()?.is_dir() { committed.push(n); }
-        } else if file.strip_suffix(".new").and_then(version_number).is_some() {
+            if entry.file_type()?.is_dir() {
+                committed.push(n);
+            }
+        } else if is_staging_dir(&file) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
     committed.sort_unstable_by(|a, b| b.cmp(a));
     for (i, number) in committed.iter().enumerate() {
         let path = dir.join(format!("v{number}"));
-        let manifest = match std::fs::read(path.join(MANIFEST)) {
+        let manifest_path = path.join(MANIFEST);
+        let manifest = match retry_io("read_manifest", &manifest_path, false, || {
+            std::fs::read(&manifest_path)
+        }) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        let Some(mut names) = parse_manifest(&manifest) else { continue };
-        let blobs = names.split_off(2);
-        let Ok([name, display]) = <[String; 2]>::try_from(names) else { continue };
+        let Some(mut names) = parse_manifest(&manifest) else {
+            tracing::warn!(dir = %path.display(), "game save: skipping corrupt manifest");
+            continue;
+        };
+        let blob_names = names.split_off(2);
+        let Ok([name, display]) = <[String; 2]>::try_from(names) else {
+            continue;
+        };
         let expected = container_dir(Path::new(""), &name);
-        if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
+        if !dir
+            .file_name()
+            .zip(expected.file_name())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
             continue;
         }
-        let complete = (0..blobs.len()).try_fold(true, |ok, b| -> std::io::Result<bool> {
-            match std::fs::metadata(path.join(b.to_string())) {
-                Ok(m) => Ok(ok && m.is_file()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(e),
+        let mut blobs = Vec::with_capacity(blob_names.len());
+        let mut complete = true;
+        for (b, blob_name) in blob_names.into_iter().enumerate() {
+            let blob_path = path.join(b.to_string());
+            match retry_io("blob_metadata", &blob_path, false, || {
+                std::fs::metadata(&blob_path)
+            }) {
+                Ok(m) if m.is_file() => blobs.push((blob_name, m.len())),
+                Ok(_) => {
+                    complete = false;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    complete = false;
+                    break;
+                }
+                Err(e) => return Err(e),
             }
-        })?;
-        if !complete { continue; }
+        }
+        if !complete {
+            tracing::warn!(
+                dir = %path.display(),
+                container = %name,
+                "game save: skipping incomplete committed version"
+            );
+            continue;
+        }
+        let modified = retry_io("manifest_metadata", &manifest_path, false, || {
+            std::fs::metadata(&manifest_path)
+        })
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64);
         for old in &committed[i + 1..] {
             let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
         }
-        return Ok(Some(Version { dir: path, highest, name, display, blobs }));
+        return Ok(Some(Version {
+            dir: path,
+            highest,
+            name,
+            display,
+            blobs,
+            modified,
+        }));
     }
-    if highest == 0 { Ok(None) } else {
-        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no complete committed save version"))
+    if highest == 0 {
+        Ok(None)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "no complete committed save version",
+        ))
     }
 }
 
@@ -243,6 +440,23 @@ fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Like [`current_named`], and if no versioned container exists yet, checks
+/// whether an unmigrated old-layout folder is still waiting (e.g. a previous
+/// migration at provider open was blocked by an external file lock) and retries
+/// migrating it on demand.
+fn current_or_migrate(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
+    if let Some(v) = current_named(dir, name)? {
+        return Ok(Some(v));
+    }
+    if let Some(root) = dir.parent() {
+        let old = root.join(file_name(name));
+        if old.is_dir() && migrate(root, name, &old).is_some() {
+            return current_named(dir, name);
+        }
+    }
+    Ok(None)
 }
 
 /// A blob of a new version: new data, or the previous version's file.
@@ -259,36 +473,72 @@ fn commit(
     display: &str,
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
-    let staged = dir.join(format!("v{number}.new"));
-    if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
-    }
-    std::fs::create_dir_all(&staged)?;
+    // Use a unique staging directory name so a leftover locked `.new` folder
+    // from an earlier interrupted save cannot block this commit.
+    let seq = UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staged = dir.join(format!("v{number}.{}-{seq}.new", std::process::id()));
+    retry_io("create_dir_all", &staged, false, || {
+        std::fs::create_dir_all(&staged)
+    })?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(path)?;
-        file.write_all(data)?;
-        file.sync_all()
+        retry_io("write_file", &path, false, || {
+            let mut file = std::fs::File::create(&path)?;
+            file.write_all(data)?;
+            file.sync_all()
+        })
     };
-    for (i, (_, source)) in blobs.iter().enumerate() {
-        let path = staged.join(i.to_string());
-        match source {
-            Source::Data(data) => write(path, data)?,
-            // Files are never changed in place, so sharing one is safe.
-            Source::Kept(from) => std::fs::hard_link(from, &path)
-                .or_else(|_| std::fs::copy(from, &path).map(drop))?,
+    let result = (|| -> std::io::Result<()> {
+        for (i, (_, source)) in blobs.iter().enumerate() {
+            let path = staged.join(i.to_string());
+            match source {
+                Source::Data(data) => write(path, data)?,
+                // Files are never changed in place, so sharing one is safe.
+                Source::Kept(from) => retry_io("hard_link", &path, false, || {
+                    std::fs::hard_link(from, &path)
+                })
+                .or_else(|_| {
+                    retry_io("copy_kept_blob", &path, false, || {
+                        std::fs::copy(from, &path)?;
+                        let file = std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&path)?;
+                        file.sync_all()
+                    })
+                })?,
+            }
         }
+        let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
+        write(staged.join(MANIFEST), &manifest(name, display, &names))?;
+        let target = dir.join(format!("v{number}"));
+        // On Windows, antivirus real-time scanners can briefly hold a handle
+        // to newly written files inside `staged`, causing directory `rename`
+        // to fail with ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION.
+        retry_io("rename_commit", &target, false, || {
+            std::fs::rename(&staged, &target)
+        })?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&staged);
     }
-    let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
-    write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
-    Ok(())
+    result
 }
 
-/// The containers under a provider's root, by exact name; containers in
-/// the old one-file-per-blob layout are converted first.
-fn containers(root: &Path) -> Vec<(String, PathBuf)> {
+/// The committed container versions under a provider's root, deduplicated by
+/// exact name; containers in the old one-file-per-blob layout are converted
+/// first.
+fn container_versions(root: &Path) -> Vec<Version> {
+    let entries = match retry_io("read_dir_root", root, false, || std::fs::read_dir(root)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            tracing::warn!(root = %root.display(), %e, "game save: failed to scan provider root");
+            return Vec::new();
+        }
+    };
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+    for entry in entries.flatten() {
         let path = entry.path();
         let file = entry.file_name().to_string_lossy().into_owned();
         if !path.is_dir() {
@@ -297,56 +547,98 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         if file.ends_with(".gone") {
             let _ = std::fs::remove_dir_all(&path);
         } else if file.contains('~') {
-            if let Ok(Some(v)) = current(&path) {
-                out.push((v.name, path));
+            match current(&path) {
+                Ok(Some(v)) => out.push(v),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        dir = %path.display(),
+                        %e,
+                        "game save: skipping unreadable container during scan"
+                    );
+                }
             }
         } else if let Some(name) = decode(&file)
             && let Some(dir) = migrate(root, &name, &path)
         {
-            out.push((name, dir));
+            match current_named(&dir, &name) {
+                Ok(Some(v)) => out.push(v),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        container = %name,
+                        dir = %dir.display(),
+                        %e,
+                        "game save: failed to read container after migration"
+                    );
+                }
+            }
         }
     }
-    out.sort();
-    out.dedup();
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.dir.cmp(&b.dir)));
+    out.dedup_by(|a, b| a.name == b.name);
     out
+}
+
+#[cfg(test)]
+fn containers(root: &Path) -> Vec<(String, PathBuf)> {
+    container_versions(root)
+        .into_iter()
+        .filter_map(|v| Some((v.name, v.dir.parent()?.to_path_buf())))
+        .collect()
 }
 
 /// Moves a container of the old layout (blob files named by encoded name,
 /// a `.display` file) into a committed version, then removes it.
 fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let dir = container_dir(root, name);
-    let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
+    let refused = |what: &Path, e: std::io::Error| -> Option<PathBuf> {
+        tracing::warn!(
+            container = name,
+            file = %what.display(),
+            %e,
+            "game save: not moved to the versioned layout yet"
+        );
+        None
+    };
+    let done = match current_named(&dir, name) {
+        Ok(v) => v.is_some(), // a crash after the commit
+        Err(e) => return refused(&dir, e),
+    };
     if !done {
         // Every blob is read or nothing is moved: a blob left out here would
         // be deleted with the old folder below, now or at a later open. What
         // cannot be read now (another program holds it) stays where it is.
-        let refused = |what: &Path, e: std::io::Error| -> Option<PathBuf> {
-            tracing::warn!(
-                container = name,
-                file = %what.display(),
-                %e,
-                "game save: not moved to the versioned layout yet"
-            );
-            None
-        };
-        let display = match std::fs::read_to_string(old.join(".display")) {
+        let display_path = old.join(".display");
+        let display = match retry_io("migrate_read_display", &display_path, false, || {
+            std::fs::read_to_string(&display_path)
+        }) {
             Ok(display) => display,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return refused(&old.join(".display"), e),
+            Err(e) => return refused(&display_path, e),
         };
         let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
-        for entry in std::fs::read_dir(old).ok()? {
+        let entries = match retry_io("migrate_read_dir", old, false, || std::fs::read_dir(old)) {
+            Ok(entries) => entries,
+            Err(e) => return refused(old, e),
+        };
+        for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => return refused(old, e),
             };
-            let Some(blob) = entry.file_name().to_str().and_then(decode) else { continue };
+            let Some(blob) = entry.file_name().to_str().and_then(decode) else {
+                continue;
+            };
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
-            match std::fs::read(entry.path()) {
+            let blob_path = entry.path();
+            match retry_io("migrate_read_blob", &blob_path, false, || {
+                std::fs::read(&blob_path)
+            }) {
                 Ok(data) => blobs.push((blob, data)),
-                Err(e) => return refused(&entry.path(), e),
+                Err(e) => return refused(&blob_path, e),
             }
         }
         blobs.sort();
@@ -354,34 +646,60 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
             .iter()
             .map(|(n, d)| (n.as_str(), Source::Data(d)))
             .collect();
-        commit(&dir, 1, name, &display, &sources).ok()?;
+        if let Err(e) = commit(&dir, 1, name, &display, &sources) {
+            return refused(&dir, e);
+        }
     }
-    std::fs::remove_dir_all(old).ok()?;
-    tracing::debug!(container = name, "game save: moved to the versioned layout");
+    if let Err(e) = retry_io("migrate_remove_old", old, true, || {
+        std::fs::remove_dir_all(old)
+    }) {
+        // The committed versioned copy is already complete; keep returning it
+        // and let a future scan finish removing the old folder.
+        tracing::warn!(
+            container = name,
+            old = %old.display(),
+            %e,
+            "game save: migrated to versioned layout, old folder removal deferred"
+        );
+    } else {
+        tracing::debug!(container = name, "game save: moved to the versioned layout");
+    }
     Some(dir)
 }
 
 fn used_bytes(root: &Path) -> u64 {
-    containers(root)
+    container_versions(root)
         .iter()
-        .filter_map(|(name, dir)| current_named(dir, name).ok().flatten())
-        .map(|v| v.sizes().iter().map(|(_, size)| size).sum::<u64>())
+        .map(Version::total_bytes)
         .sum()
 }
 
 struct Provider {
     root: PathBuf,
 }
+#[derive(Clone)]
 struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
     display: Option<String>,
-    /// Blob writes (`Some`) and deletions (`None`), in order.
-    changes: Vec<(String, Option<Vec<u8>>)>,
+    /// Blob writes (`Some`) and deletions (`None`), in order. Payloads are
+    /// reference-counted so async submission snapshots the update cheaply and
+    /// safely even if the title closes the update handle immediately after.
+    changes: Vec<(String, Option<Arc<[u8]>>)>,
+}
+
+impl Update {
+    fn payload_bytes(&self) -> usize {
+        self.changes
+            .iter()
+            .map(|(_, d)| d.as_ref().map_or(0, |b| b.len()))
+            .sum()
+    }
 }
 
 /// A handle we gave out.
@@ -409,15 +727,14 @@ impl Provider {
         let root = saves
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
-        std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
-        containers(&root); // converts old containers now
+        if let Err(e) = retry_io("create_provider_root", &root, false, || {
+            std::fs::create_dir_all(&root)
+        }) {
+            return Err(io_error(&root, &e));
+        }
+        container_versions(&root); // converts old containers now
         Ok(Provider { root })
-    }
-
-    fn remaining(&self) -> u64 {
-        let _saves = saves_lock();
-        remaining(&self.root)
     }
 
     fn container(&self, name: &str) -> Container {
@@ -433,6 +750,11 @@ fn remaining(root: &Path) -> u64 {
     QUOTA
         .saturating_sub(used_bytes(root))
         .min(storage::disk_free(root))
+}
+
+fn remaining_locked(root: &Path) -> u64 {
+    let _saves = saves_lock();
+    remaining(root)
 }
 
 /// Why an update writing `written` bytes, `replaced` of them over blobs it
@@ -451,7 +773,13 @@ fn no_room(written: u64, replaced: u64, used: u64, free: u64) -> Option<HRESULT>
 }
 
 fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
-    tracing::warn!(dir = %dir.display(), %e, "game save: failed");
+    tracing::warn!(
+        dir = %dir.display(),
+        kind = ?e.kind(),
+        raw_os_error = ?e.raw_os_error(),
+        %e,
+        "game save: failed"
+    );
     if e.kind() == std::io::ErrorKind::StorageFull {
         OUT_OF_LOCAL_STORAGE
     } else {
@@ -463,21 +791,31 @@ impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
         let _saves = saves_lock();
-        let current = match current(&self.dir) {
-            Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        let current = match current_or_migrate(&self.dir, &self.name) {
+            Ok(Some(v)) => Some(v),
+            Ok(None) => match current(&self.dir) {
+                Ok(Some(other)) => {
+                    // Another container's name hashes alike: never mix the two.
+                    tracing::warn!(
+                        container = %self.name,
+                        existing = %other.name,
+                        dir = %self.dir.display(),
+                        "game save: hash collision with existing container"
+                    );
+                    return NO_ACCESS;
+                }
+                Ok(None) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return io_error(&self.dir, &e),
+            },
             Err(e) => return io_error(&self.dir, &e),
         };
-        if current.as_ref().is_some_and(|v| v.name != self.name) {
-            // Another container's name hashes alike: never mix the two.
-            return NO_ACCESS;
-        }
         // The blobs after the update: name → new data or the kept file.
         let mut blobs: Vec<(&str, Source<'_>)> = current
             .iter()
             .flat_map(|v| {
                 let kept = v.blobs.iter().enumerate();
-                kept.map(|(i, n)| (n.as_str(), Source::Kept(v.blob(i))))
+                kept.map(|(i, (n, _))| (n.as_str(), Source::Kept(v.blob(i))))
             })
             .collect();
         for (name, data) in &self.changes {
@@ -495,21 +833,42 @@ impl Update {
             })
             .sum();
         if written > MAX_UPDATE {
+            tracing::warn!(
+                container = %self.name,
+                written,
+                max = MAX_UPDATE,
+                "game save: update exceeds MAX_UPDATE"
+            );
             return UPDATE_TOO_BIG;
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
-            let sizes = v.sizes();
-            let changed = sizes.iter().filter(|(n, _)| self.changes.iter().any(|(c, _)| c == n));
-            changed.map(|(_, size)| size).sum()
+            let changed = v
+                .blobs
+                .iter()
+                .filter(|(n, _)| self.changes.iter().any(|(c, _)| c == n));
+            changed.map(|(_, size)| *size).sum()
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
+        let used = used_bytes(root);
         let free = storage::disk_free(root);
-        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
+        if let Some(hr) = no_room(written as u64, replaced, used, free) {
+            tracing::warn!(
+                container = %self.name,
+                written,
+                replaced,
+                used,
+                free,
+                hr = format_args!("{:#010x}", hr_hex(hr)),
+                "game save: insufficient quota or local disk space"
+            );
             return hr;
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else { return NO_ACCESS };
+        let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else {
+            tracing::warn!(container = %self.name, "game save: version number overflow");
+            return NO_ACCESS;
+        };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
@@ -536,8 +895,12 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     std::fs::create_dir(dir.join("v09")).unwrap();
     let c = Container { dir: dir.clone(), name: "test".into() };
     assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
-    let update = Update { dir: dir.clone(), name: "test".into(), display: None,
-        changes: vec![("checkpoint".into(), Some(b"next".to_vec()))] };
+    let update = Update {
+        dir: dir.clone(),
+        name: "test".into(),
+        display: None,
+        changes: vec![("checkpoint".into(), Some(Arc::from(b"next".as_slice())))],
+    };
     assert_eq!(update.submit(), S_OK);
     assert!(dir.join("v5/manifest").is_file());
     assert_eq!(read(&c, None).unwrap()[0].1, b"next");
@@ -609,32 +972,60 @@ fn crash_after_migration_commit_does_not_duplicate_container() {
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_lock();
     let dir = container_dir(root, name);
-    match current_named(&dir, name) {
-        Ok(Some(_)) => {}
-        Ok(None) => return S_OK,
+    let exists = match current_named(&dir, name) {
+        Ok(Some(_)) => true,
+        Ok(None) => {
+            // Also check for an unmigrated old-layout container folder.
+            let old = root.join(file_name(name));
+            if old.is_dir() {
+                if let Err(e) = retry_io("delete_old_container", &old, true, || {
+                    std::fs::remove_dir_all(&old)
+                }) {
+                    return io_error(&old, &e);
+                }
+            }
+            return S_OK;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            // Corrupt container with no complete version: allow the title to delete it.
+            dir.exists()
+        }
         Err(e) => return io_error(&dir, &e),
+    };
+    if !exists {
+        return S_OK;
     }
-    let gone = dir.with_extension("gone");
-    let _ = std::fs::remove_dir_all(&gone);
-    if let Err(e) = std::fs::rename(&dir, &gone) {
+    // Use a unique `.gone` name so a leftover locked `.gone` directory never
+    // blocks deleting the container.
+    let seq = UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut gone_name = dir.file_name().unwrap_or_default().to_os_string();
+    gone_name.push(format!(".{}-{seq}.gone", std::process::id()));
+    let gone = dir.with_file_name(gone_name);
+    if let Err(e) = retry_io("rename_delete", &dir, false, || std::fs::rename(&dir, &gone)) {
         return io_error(&dir, &e);
     }
-    let _ = std::fs::remove_dir_all(&gone);
+    let _ = retry_io("remove_gone", &gone, true, || std::fs::remove_dir_all(&gone));
     S_OK
 }
 
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
-    let version = current_named(&c.dir, &c.name)
+    let version = current_or_migrate(&c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
-    let names = names.unwrap_or_else(|| version.blobs.clone());
+    let names = names.unwrap_or_else(|| version.blobs.iter().map(|(n, _)| n.clone()).collect());
     names
         .into_iter()
         .map(|name| {
-            let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
+            let i = version
+                .blobs
+                .iter()
+                .position(|(b, _)| *b == name)
+                .ok_or(BLOB_NOT_FOUND)?;
+            let blob_path = version.blob(i);
+            let data = retry_io("read_blob", &blob_path, false, || std::fs::read(&blob_path))
+                .map_err(|e| io_error(&c.dir, &e))?;
             Ok((name, data))
         })
         .collect()
@@ -693,26 +1084,30 @@ pub struct BlobInfo {
 
 /// Calls `callback` with the information of each container that passes
 /// `keep` until it returns false; never under our lock (it may call us).
-fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callback: ContainerCallback) {
-    let infos: Vec<(CString, CString, u32, u64, i64)> = {
+/// Returns the names of containers delivered to the callback.
+fn report(
+    root: &Path,
+    keep: impl Fn(&str) -> bool,
+    context: *mut c_void,
+    callback: ContainerCallback,
+) -> Vec<(String, u32, u64)> {
+    let infos: Vec<(String, CString, CString, u32, u64, i64)> = {
         let _saves = saves_lock();
-        containers(root)
+        container_versions(root)
             .into_iter()
-            .filter(|(name, _)| keep(name))
-            .filter_map(|(name, dir)| current_named(&dir, &name).ok().flatten())
+            .filter(|v| keep(&v.name))
             .map(|v| {
-                let modified = std::fs::metadata(v.dir.join(MANIFEST))
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs() as i64);
-                let size = v.sizes().iter().map(|(_, s)| s).sum();
+                let size = v.total_bytes();
                 let count = v.blobs.len() as u32;
-                (cstring(&v.name), cstring(&v.display), count, size, modified)
+                let cname = cstring(&v.name);
+                let cdisplay = cstring(&v.display);
+                (v.name, cname, cdisplay, count, size, v.modified)
             })
             .collect()
     };
-    for (name, display, blob_count, total_size, last_modified) in &infos {
+    let mut reported = Vec::with_capacity(infos.len());
+    for (raw_name, name, display, blob_count, total_size, last_modified) in &infos {
+        reported.push((raw_name.clone(), *blob_count, *total_size));
         let info = ContainerInfo {
             name: name.as_ptr(),
             display_name: display.as_ptr(),
@@ -725,10 +1120,128 @@ fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callba
             break;
         }
     }
+    reported
 }
 
 fn cstring(s: &str) -> CString {
     CString::new(s.replace('\0', "")).unwrap_or_default()
+}
+
+fn open_provider(config: Option<&str>) -> Result<Provider, HRESULT> {
+    let saves = runtime::title().saves();
+    if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        tracing::warn!(
+            config = config.unwrap_or(""),
+            saves = %saves.display(),
+            "game save: title saves path is unset"
+        );
+        return Err(NO_ACCESS);
+    }
+    Provider::open(&saves, config)
+}
+
+fn log_submit(container: &str, blobs: usize, bytes: usize, hr: HRESULT) {
+    // Keep the exact message and field names ("game save: update submitted")
+    // so existing log checks continue to match.
+    if hr < 0 {
+        tracing::warn!(
+            container,
+            blobs,
+            bytes,
+            hr = format_args!("{:#010x}", hr_hex(hr)),
+            "game save: update submitted"
+        );
+    } else {
+        tracing::info!(
+            container,
+            blobs,
+            bytes,
+            hr = format_args!("{:#010x}", hr_hex(hr)),
+            "game save: update submitted"
+        );
+    }
+}
+
+fn blob_names_summary(blobs: &[(String, Vec<u8>)]) -> String {
+    blobs
+        .iter()
+        .map(|(n, d)| format!("{n}({}B)", d.len()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn enumerate_blobs_inner(
+    container: *const Container,
+    prefix: Option<&str>,
+    context: *mut c_void,
+    callback: Option<BlobCallback>,
+    op: &str,
+) -> HRESULT {
+    let prefix_str = prefix.unwrap_or("");
+    let (Some(c), Some(callback)) = (get(container), callback) else {
+        tracing::warn!(
+            op,
+            prefix = prefix_str,
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: enumerate blobs invalid arg"
+        );
+        return E_INVALIDARG;
+    };
+    tracing::info!(
+        op,
+        container = %c.name,
+        prefix = prefix_str,
+        "game save: enumerate blobs enter"
+    );
+    let blobs = {
+        let _saves = saves_lock();
+        match current_or_migrate(&c.dir, &c.name) {
+            Ok(Some(v)) => v.blobs,
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                let hr = io_error(&c.dir, &e);
+                tracing::warn!(
+                    op,
+                    container = %c.name,
+                    prefix = prefix_str,
+                    hr = format_args!("{:#010x}", hr_hex(hr)),
+                    "game save: enumerate blobs exit"
+                );
+                return hr;
+            }
+        }
+    };
+    let matching: Vec<(String, u64)> = blobs
+        .into_iter()
+        .filter(|(n, _)| n.starts_with(prefix_str))
+        .collect();
+    let total_bytes: u64 = matching.iter().map(|(_, s)| *s).sum();
+    let names_list: String = matching
+        .iter()
+        .map(|(n, s)| format!("{n}({s}B)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    for (name, size) in &matching {
+        let cname = cstring(name);
+        let info = BlobInfo {
+            name: cname.as_ptr(),
+            size: *size as u32,
+        };
+        if !callback(&info, context) {
+            break;
+        }
+    }
+    tracing::info!(
+        op,
+        container = %c.name,
+        prefix = prefix_str,
+        blobs = matching.len(),
+        blob_names = %names_list,
+        bytes = total_bytes,
+        hr = format_args!("{:#010x}", hr_hex(S_OK)),
+        "game save: enumerate blobs exit"
+    );
+    S_OK
 }
 
 static INIT: u8 = 0;
@@ -737,30 +1250,149 @@ static DELETE: u8 = 0;
 static READ: u8 = 0;
 static SUBMIT: u8 = 0;
 
+extern "system" fn initialize_blocking(
+    _: This,
+    _user: *const c_void,
+    config: *const c_char,
+    sync_on_demand: bool,
+    out: *mut *mut Provider,
+) -> HRESULT {
+    let config = text(config);
+    tracing::info!(
+        config = config.as_deref().unwrap_or(""),
+        sync_on_demand,
+        "game save: initialize enter"
+    );
+    if out.is_null() {
+        tracing::warn!(
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: initialize exit"
+        );
+        return E_INVALIDARG;
+    }
+    match open_provider(config.as_deref()) {
+        Ok(p) => {
+            let root = p.root.clone();
+            let hr = put(out, give(p));
+            tracing::info!(
+                root = %root.display(),
+                hr = format_args!("{:#010x}", hr_hex(hr)),
+                "game save: initialize exit"
+            );
+            hr
+        }
+        Err(hr) => {
+            tracing::warn!(
+                config = config.as_deref().unwrap_or(""),
+                hr = format_args!("{:#010x}", hr_hex(hr)),
+                "game save: initialize exit"
+            );
+            hr
+        }
+    }
+}
+
 extern "system" fn initialize_async(
     _: This,
     _user: *const c_void,
     config: *const c_char,
-    _sync_on_demand: bool,
+    sync_on_demand: bool,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let saves = runtime::title().saves();
-    let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
-        Err(NO_ACCESS)
-    } else {
-        Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
-    };
-    xasync::finished_with(block, (&raw const INIT).cast(), result)
+    let config = text(config);
+    tracing::info!(
+        config = config.as_deref().unwrap_or(""),
+        sync_on_demand,
+        block = block as usize,
+        "game save: initialize_async enter"
+    );
+    let begin_hr = schedule_save_async(block, (&raw const INIT).cast(), move || {
+        match open_provider(config.as_deref()) {
+            Ok(p) => {
+                tracing::info!(
+                    root = %p.root.display(),
+                    hr = format_args!("{:#010x}", hr_hex(S_OK)),
+                    "game save: initialize_async done"
+                );
+                Ok(xasync::bytes(give(p)))
+            }
+            Err(hr) => {
+                tracing::warn!(
+                    config = config.as_deref().unwrap_or(""),
+                    hr = format_args!("{:#010x}", hr_hex(hr)),
+                    "game save: initialize_async done"
+                );
+                Err(hr)
+            }
+        }
+    });
+    if begin_hr < 0 {
+        tracing::warn!(
+            block = block as usize,
+            hr = format_args!("{:#010x}", hr_hex(begin_hr)),
+            "game save: initialize_async begin failed"
+        );
+    }
+    begin_hr
 }
 extern "system" fn initialize_result(
     _: This,
     block: *mut AsyncBlock,
     out: *mut *mut Provider,
 ) -> HRESULT {
-    xasync::result(block, (&raw const INIT).cast(), out)
+    let hr = xasync::result(block, (&raw const INIT).cast(), out);
+    if hr < 0 {
+        tracing::warn!(
+            block = block as usize,
+            hr = format_args!("{:#010x}", hr_hex(hr)),
+            "game save: initialize_result exit"
+        );
+    } else {
+        tracing::info!(
+            block = block as usize,
+            hr = format_args!("{:#010x}", hr_hex(hr)),
+            "game save: initialize_result exit"
+        );
+    }
+    hr
 }
 extern "system" fn close_provider(_: This, provider: *mut Provider) {
+    if let Some(p) = get(provider) {
+        tracing::info!(root = %p.root.display(), "game save: close_provider");
+    } else {
+        tracing::info!("game save: close_provider (null)");
+    }
     take(provider);
+}
+
+extern "system" fn quota_blocking(
+    _: This,
+    provider: *const Provider,
+    out: *mut i64,
+) -> HRESULT {
+    tracing::info!("game save: quota enter");
+    let Some(p) = get(provider) else {
+        tracing::warn!(
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: quota exit"
+        );
+        return E_INVALIDARG;
+    };
+    if out.is_null() {
+        tracing::warn!(
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: quota exit"
+        );
+        return E_INVALIDARG;
+    }
+    let rem = remaining_locked(&p.root) as i64;
+    let hr = put(out, rem);
+    tracing::info!(
+        remaining = rem,
+        hr = format_args!("{:#010x}", hr_hex(hr)),
+        "game save: quota exit"
+    );
+    hr
 }
 
 extern "system" fn quota_async(
@@ -768,13 +1400,85 @@ extern "system" fn quota_async(
     provider: *const Provider,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let result = get(provider)
-        .ok_or(E_INVALIDARG)
-        .map(|p| xasync::bytes(p.remaining() as i64));
-    xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result)
+    tracing::info!(block = block as usize, "game save: quota_async enter");
+    let root = get(provider).map(|p| p.root.clone());
+    let begin_hr = schedule_save_async(block, (&raw const QUOTA_CALL).cast(), move || match root {
+        Some(root) => {
+            let rem = remaining_locked(&root) as i64;
+            tracing::info!(
+                remaining = rem,
+                hr = format_args!("{:#010x}", hr_hex(S_OK)),
+                "game save: quota_async done"
+            );
+            Ok(xasync::bytes(rem))
+        }
+        None => {
+            tracing::warn!(
+                hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+                "game save: quota_async done (null provider)"
+            );
+            Err(E_INVALIDARG)
+        }
+    });
+    if begin_hr < 0 {
+        tracing::warn!(
+            block = block as usize,
+            hr = format_args!("{:#010x}", hr_hex(begin_hr)),
+            "game save: quota_async begin failed"
+        );
+    }
+    begin_hr
 }
 extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
-    xasync::result(block, (&raw const QUOTA_CALL).cast(), out)
+    let hr = xasync::result(block, (&raw const QUOTA_CALL).cast(), out);
+    if hr < 0 {
+        tracing::warn!(
+            block = block as usize,
+            hr = format_args!("{:#010x}", hr_hex(hr)),
+            "game save: quota_result exit"
+        );
+    } else {
+        // SAFETY: `xasync::result` succeeded, so `out` was non-null and written.
+        let rem = unsafe { out.read() };
+        tracing::info!(
+            block = block as usize,
+            remaining = rem,
+            hr = format_args!("{:#010x}", hr_hex(hr)),
+            "game save: quota_result exit"
+        );
+    }
+    hr
+}
+
+extern "system" fn delete_blocking(
+    _: This,
+    provider: *const Provider,
+    name: *const c_char,
+) -> HRESULT {
+    let name = text(name);
+    tracing::info!(
+        container = name.as_deref().unwrap_or("<null>"),
+        "game save: delete enter"
+    );
+    let hr = match (get(provider), name.as_deref()) {
+        (Some(p), Some(name)) if valid_container(name) => delete(&p.root, name),
+        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
+        _ => E_INVALIDARG,
+    };
+    if hr < 0 {
+        tracing::warn!(
+            container = name.as_deref().unwrap_or("<null>"),
+            hr = format_args!("{:#010x}", hr_hex(hr)),
+            "game save: delete exit"
+        );
+    } else {
+        tracing::info!(
+            container = name.as_deref().unwrap_or("<null>"),
+            hr = format_args!("{:#010x}", hr_hex(hr)),
+            "game save: delete exit"
+        );
+    }
+    hr
 }
 
 extern "system" fn delete_async(
@@ -783,16 +1487,61 @@ extern "system" fn delete_async(
     name: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let hr = match (get(provider), text(name)) {
-        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
-        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
-        _ => E_INVALIDARG,
-    };
-    xasync::finished(block, (&raw const DELETE).cast(), hr)
+    let root = get(provider).map(|p| p.root.clone());
+    let name = text(name);
+    tracing::info!(
+        container = name.as_deref().unwrap_or("<null>"),
+        block = block as usize,
+        "game save: delete_async enter"
+    );
+    let begin_hr = schedule_save_async(block, (&raw const DELETE).cast(), move || {
+        let hr = match (root, name.as_deref()) {
+            (Some(root), Some(name)) if valid_container(name) => delete(&root, name),
+            (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
+            _ => E_INVALIDARG,
+        };
+        if hr < 0 {
+            tracing::warn!(
+                container = name.as_deref().unwrap_or("<null>"),
+                hr = format_args!("{:#010x}", hr_hex(hr)),
+                "game save: delete_async done"
+            );
+            Err(hr)
+        } else {
+            tracing::info!(
+                container = name.as_deref().unwrap_or("<null>"),
+                hr = format_args!("{:#010x}", hr_hex(hr)),
+                "game save: delete_async done"
+            );
+            Ok(Vec::new())
+        }
+    });
+    if begin_hr < 0 {
+        tracing::warn!(
+            block = block as usize,
+            hr = format_args!("{:#010x}", hr_hex(begin_hr)),
+            "game save: delete_async begin failed"
+        );
+    }
+    begin_hr
 }
 extern "system" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
-    xasync::XAsyncGetResult(block, (&raw const DELETE).cast(), 0, none, none.cast())
+    let hr = xasync::XAsyncGetResult(block, (&raw const DELETE).cast(), 0, none, none.cast());
+    if hr < 0 {
+        tracing::warn!(
+            block = block as usize,
+            hr = format_args!("{:#010x}", hr_hex(hr)),
+            "game save: delete_result exit"
+        );
+    } else {
+        tracing::info!(
+            block = block as usize,
+            hr = format_args!("{:#010x}", hr_hex(hr)),
+            "game save: delete_result exit"
+        );
+    }
+    hr
 }
 
 /// Reports the container if it exists; a missing one is no error, the
@@ -804,13 +1553,74 @@ extern "system" fn container_info(
     context: *mut c_void,
     callback: Option<ContainerCallback>,
 ) -> HRESULT {
-    let (Some(p), Some(name), Some(callback)) = (get(provider), text(name), callback) else {
+    let name_opt = text(name);
+    tracing::info!(
+        container = name_opt.as_deref().unwrap_or("<null>"),
+        "game save: container_info enter"
+    );
+    let (Some(p), Some(name), Some(callback)) = (get(provider), name_opt, callback) else {
+        tracing::warn!(
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: container_info exit"
+        );
         return E_INVALIDARG;
     };
     if !valid_container(&name) {
+        tracing::warn!(
+            container = %name,
+            hr = format_args!("{:#010x}", hr_hex(INVALID_CONTAINER_NAME)),
+            "game save: container_info exit"
+        );
         return INVALID_CONTAINER_NAME;
     }
-    report(&p.root, |n| n == name, context, callback);
+    let dir = container_dir(&p.root, &name);
+    let found = {
+        let _saves = saves_lock();
+        match current_or_migrate(&dir, &name) {
+            Ok(v) => v,
+            Err(e) => {
+                let hr = io_error(&dir, &e);
+                tracing::warn!(
+                    container = %name,
+                    hr = format_args!("{:#010x}", hr_hex(hr)),
+                    "game save: container_info exit"
+                );
+                return hr;
+            }
+        }
+    };
+    if let Some(v) = found {
+        let total_size = v.total_bytes();
+        let blob_count = v.blobs.len() as u32;
+        let cname = cstring(&v.name);
+        let cdisplay = cstring(&v.display);
+        let info = ContainerInfo {
+            name: cname.as_ptr(),
+            display_name: cdisplay.as_ptr(),
+            blob_count,
+            total_size,
+            last_modified: v.modified,
+            needs_sync: false,
+        };
+        let _ = callback(&info, context);
+        tracing::info!(
+            container = %name,
+            found = true,
+            blobs = blob_count,
+            bytes = total_size,
+            hr = format_args!("{:#010x}", hr_hex(S_OK)),
+            "game save: container_info exit"
+        );
+    } else {
+        tracing::info!(
+            container = %name,
+            found = false,
+            blobs = 0u32,
+            bytes = 0u64,
+            hr = format_args!("{:#010x}", hr_hex(S_OK)),
+            "game save: container_info exit"
+        );
+    }
     S_OK
 }
 
@@ -820,10 +1630,59 @@ extern "system" fn enumerate_containers(
     context: *mut c_void,
     callback: Option<ContainerCallback>,
 ) -> HRESULT {
+    tracing::info!("game save: enumerate_containers enter");
     let (Some(p), Some(callback)) = (get(provider), callback) else {
+        tracing::warn!(
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: enumerate_containers exit"
+        );
         return E_INVALIDARG;
     };
-    report(&p.root, |_| true, context, callback);
+    let reported = report(&p.root, |_| true, context, callback);
+    let summary: String = reported
+        .iter()
+        .map(|(n, b, s)| format!("{n}({b} blobs,{s}B)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    tracing::info!(
+        count = reported.len(),
+        containers = %summary,
+        hr = format_args!("{:#010x}", hr_hex(S_OK)),
+        "game save: enumerate_containers exit"
+    );
+    S_OK
+}
+
+extern "system" fn enumerate_containers_by_name(
+    _: This,
+    provider: *const Provider,
+    prefix: *const c_char,
+    context: *mut c_void,
+    callback: Option<ContainerCallback>,
+) -> HRESULT {
+    let prefix = text(prefix).unwrap_or_default();
+    tracing::info!(%prefix, "game save: enumerate_containers_by_name enter");
+    let (Some(p), Some(callback)) = (get(provider), callback) else {
+        tracing::warn!(
+            %prefix,
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: enumerate_containers_by_name exit"
+        );
+        return E_INVALIDARG;
+    };
+    let reported = report(&p.root, |n| n.starts_with(&prefix), context, callback);
+    let summary: String = reported
+        .iter()
+        .map(|(n, b, s)| format!("{n}({b} blobs,{s}B)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    tracing::info!(
+        %prefix,
+        count = reported.len(),
+        containers = %summary,
+        hr = format_args!("{:#010x}", hr_hex(S_OK)),
+        "game save: enumerate_containers_by_name exit"
+    );
     S_OK
 }
 
@@ -834,16 +1693,58 @@ extern "system" fn create_container(
     name: *const c_char,
     out: *mut *mut Container,
 ) -> HRESULT {
-    let (Some(p), Some(name)) = (get(provider), text(name)) else {
+    let name_opt = text(name);
+    tracing::info!(
+        container = name_opt.as_deref().unwrap_or("<null>"),
+        "game save: create_container enter"
+    );
+    let (Some(p), Some(name)) = (get(provider), name_opt) else {
+        tracing::warn!(
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: create_container exit"
+        );
         return E_INVALIDARG;
     };
+    if out.is_null() {
+        tracing::warn!(
+            container = %name,
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: create_container exit"
+        );
+        return E_INVALIDARG;
+    }
     if !valid_container(&name) {
+        tracing::warn!(
+            container = %name,
+            hr = format_args!("{:#010x}", hr_hex(INVALID_CONTAINER_NAME)),
+            "game save: create_container exit"
+        );
         return INVALID_CONTAINER_NAME;
     }
-    put(out, give(p.container(&name)))
+    let hr = put(out, give(p.container(&name)));
+    tracing::info!(
+        container = %name,
+        hr = format_args!("{:#010x}", hr_hex(hr)),
+        "game save: create_container exit"
+    );
+    hr
 }
 extern "system" fn close_container(_: This, container: *mut Container) {
+    if let Some(c) = get(container) {
+        tracing::info!(container = %c.name, "game save: close_container");
+    } else {
+        tracing::info!("game save: close_container (null)");
+    }
     take(container);
+}
+
+extern "system" fn enumerate_all_blobs(
+    _: This,
+    container: *const Container,
+    context: *mut c_void,
+    callback: Option<BlobCallback>,
+) -> HRESULT {
+    enumerate_blobs_inner(container, None, context, callback, "enumerate_all_blobs")
 }
 
 extern "system" fn enumerate_blobs(
@@ -853,26 +1754,14 @@ extern "system" fn enumerate_blobs(
     context: *mut c_void,
     callback: Option<BlobCallback>,
 ) -> HRESULT {
-    let (Some(c), Some(callback)) = (get(container), callback) else {
-        return E_INVALIDARG;
-    };
-    let prefix = text(prefix).unwrap_or_default();
-    let blobs = {
-        let _saves = saves_lock();
-        let version = current_named(&c.dir, &c.name).ok().flatten();
-        version.map(|v| v.sizes()).unwrap_or_default()
-    };
-    for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
-        let name = cstring(&name);
-        let info = BlobInfo {
-            name: name.as_ptr(),
-            size: size as u32,
-        };
-        if !callback(&info, context) {
-            break;
-        }
-    }
-    S_OK
+    let prefix = text(prefix);
+    enumerate_blobs_inner(
+        container,
+        prefix.as_deref(),
+        context,
+        callback,
+        "enumerate_blobs",
+    )
 }
 
 extern "system" fn read_blobs(
@@ -884,25 +1773,72 @@ extern "system" fn read_blobs(
     out: *mut u8,
 ) -> HRESULT {
     let Some(c) = get(container) else {
+        tracing::warn!(
+            size,
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: read_blobs exit (null container)"
+        );
         return E_INVALIDARG;
     };
-    // SAFETY: the title passes its count.
-    let wanted = unsafe { count.as_ref() }.copied().unwrap_or(0);
-    let blobs = match read(c, names(blob_names, wanted)) {
+    if count.is_null() {
+        tracing::warn!(
+            container = %c.name,
+            size,
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: read_blobs exit (null count)"
+        );
+        return E_INVALIDARG;
+    }
+    // SAFETY: checked non-null; the title passes its input count.
+    let wanted = unsafe { *count };
+    let requested = names(blob_names, wanted);
+    tracing::info!(
+        container = %c.name,
+        requested = ?requested,
+        size,
+        "game save: read_blobs enter"
+    );
+    let blobs = match read(c, requested) {
         Ok(blobs) => blobs,
-        Err(hr) => return hr,
+        Err(hr) => {
+            tracing::warn!(
+                container = %c.name,
+                size,
+                hr = format_args!("{:#010x}", hr_hex(hr)),
+                "game save: read_blobs exit"
+            );
+            return hr;
+        }
     };
     let bytes = layout(&blobs, out as usize);
     if out.is_null() || size < bytes.len() {
+        tracing::warn!(
+            container = %c.name,
+            blobs = blobs.len(),
+            blob_names = %blob_names_summary(&blobs),
+            size,
+            needed = bytes.len(),
+            hr = format_args!("{:#010x}", hr_hex(BUFFER_TOO_SMALL)),
+            "game save: read_blobs exit"
+        );
         return BUFFER_TOO_SMALL;
     }
     // SAFETY: the buffer holds `size` bytes, checked above.
     unsafe { out.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
-    put(count, blobs.len() as u32)
+    let hr = put(count, blobs.len() as u32);
+    tracing::info!(
+        container = %c.name,
+        blobs = blobs.len(),
+        blob_names = %blob_names_summary(&blobs),
+        bytes = bytes.len(),
+        hr = format_args!("{:#010x}", hr_hex(hr)),
+        "game save: read_blobs exit"
+    );
+    hr
 }
 
-/// Read at once; the result holds the layout with pointers relative to the
-/// title's buffer, fixed up when the title takes it.
+/// Reads asynchronously on `SAVE_WORKER`; the result holds the layout with
+/// pointers relative to the title's buffer, fixed up when the title takes it.
 extern "system" fn read_async(
     _: This,
     container: *const Container,
@@ -910,11 +1846,60 @@ extern "system" fn read_async(
     count: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let result = match get(container) {
-        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
-        None => Err(E_INVALIDARG),
-    };
-    xasync::finished_with(block, (&raw const READ).cast(), result)
+    let container = get(container).cloned();
+    // Snapshot the title's blob-name strings before returning so the title may
+    // free its pointer array immediately after `read_async` returns.
+    let requested = names(blob_names, count);
+    let cname = container
+        .as_ref()
+        .map_or("<null>", |c| c.name.as_str())
+        .to_owned();
+    tracing::info!(
+        container = %cname,
+        requested = ?requested,
+        block = block as usize,
+        "game save: read_async enter"
+    );
+    let begin_hr = schedule_save_async(block, (&raw const READ).cast(), move || match container {
+        Some(c) => match read(&c, requested) {
+            Ok(blobs) => {
+                let bytes = layout(&blobs, 0);
+                tracing::info!(
+                    container = %c.name,
+                    blobs = blobs.len(),
+                    blob_names = %blob_names_summary(&blobs),
+                    bytes = bytes.len(),
+                    hr = format_args!("{:#010x}", hr_hex(S_OK)),
+                    "game save: read_async done"
+                );
+                Ok(bytes)
+            }
+            Err(hr) => {
+                tracing::warn!(
+                    container = %c.name,
+                    hr = format_args!("{:#010x}", hr_hex(hr)),
+                    "game save: read_async done"
+                );
+                Err(hr)
+            }
+        },
+        None => {
+            tracing::warn!(
+                hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+                "game save: read_async done (null container)"
+            );
+            Err(E_INVALIDARG)
+        }
+    });
+    if begin_hr < 0 {
+        tracing::warn!(
+            container = %cname,
+            block = block as usize,
+            hr = format_args!("{:#010x}", hr_hex(begin_hr)),
+            "game save: read_async begin failed"
+        );
+    }
+    begin_hr
 }
 extern "system" fn read_result(
     _: This,
@@ -923,14 +1908,38 @@ extern "system" fn read_result(
     out: *mut u8,
     count: *mut u32,
 ) -> HRESULT {
+    if count.is_null() {
+        tracing::warn!(
+            block = block as usize,
+            size,
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: read_result exit (null count)"
+        );
+        return E_INVALIDARG;
+    }
     let mut used = 0;
     let hr = xasync::XAsyncGetResult(block, (&raw const READ).cast(), size, out.cast(), &mut used);
     // The documented error for a small buffer; the result stays for a
     // retry with a larger one.
     if hr == xasync::E_NOT_SUFFICIENT_BUFFER {
+        let mut needed = 0usize;
+        let _ = xasync::XAsyncGetResultSize(block, &mut needed);
+        tracing::warn!(
+            block = block as usize,
+            size,
+            needed,
+            hr = format_args!("{:#010x}", hr_hex(BUFFER_TOO_SMALL)),
+            "game save: read_result exit"
+        );
         return BUFFER_TOO_SMALL;
     }
     if hr < 0 {
+        tracing::warn!(
+            block = block as usize,
+            size,
+            hr = format_args!("{:#010x}", hr_hex(hr)),
+            "game save: read_result exit"
+        );
         return hr;
     }
     // The first name follows the blob array, so its offset gives the count.
@@ -949,7 +1958,16 @@ extern "system" fn read_result(
             }
         }
     }
-    put(count, blobs as u32)
+    let hr = put(count, blobs as u32);
+    tracing::info!(
+        block = block as usize,
+        size,
+        used,
+        blobs,
+        hr = format_args!("{:#010x}", hr_hex(hr)),
+        "game save: read_result exit"
+    );
+    hr
 }
 
 extern "system" fn create_update(
@@ -958,20 +1976,53 @@ extern "system" fn create_update(
     display: *const c_char,
     out: *mut *mut Update,
 ) -> HRESULT {
+    let display_name = text(display);
     let Some(c) = get(container) else {
+        tracing::warn!(
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: create_update exit (null container)"
+        );
         return E_INVALIDARG;
     };
-    put(
+    tracing::info!(
+        container = %c.name,
+        display = display_name.as_deref().unwrap_or(""),
+        "game save: create_update enter"
+    );
+    if out.is_null() {
+        tracing::warn!(
+            container = %c.name,
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: create_update exit (null out)"
+        );
+        return E_INVALIDARG;
+    }
+    let hr = put(
         out,
         give(Update {
             name: c.name.clone(),
             dir: c.dir.clone(),
-            display: text(display),
+            display: display_name,
             changes: Vec::new(),
         }),
-    )
+    );
+    tracing::info!(
+        container = %c.name,
+        hr = format_args!("{:#010x}", hr_hex(hr)),
+        "game save: create_update exit"
+    );
+    hr
 }
 extern "system" fn close_update(_: This, update: *mut Update) {
+    if let Some(u) = get(update) {
+        tracing::info!(
+            container = %u.name,
+            blobs = u.changes.len(),
+            "game save: close_update"
+        );
+    } else {
+        tracing::info!("game save: close_update (null)");
+    }
     take(update);
 }
 
@@ -984,20 +2035,46 @@ extern "system" fn write_blob(
 ) -> HRESULT {
     // SAFETY: a handle we gave out; the title does not use it concurrently.
     let (Some(update), Some(name)) = (unsafe { update.as_mut() }, text(name)) else {
+        tracing::warn!(
+            size,
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: write_blob exit (invalid arg)"
+        );
         return E_INVALIDARG;
     };
     if name.is_empty() || (data.is_null() && size > 0) {
+        tracing::warn!(
+            container = %update.name,
+            blob = %name,
+            bytes = size,
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: write_blob exit"
+        );
         return E_INVALIDARG;
     }
     if size > MAX_UPDATE {
+        tracing::warn!(
+            container = %update.name,
+            blob = %name,
+            bytes = size,
+            hr = format_args!("{:#010x}", hr_hex(UPDATE_TOO_BIG)),
+            "game save: write_blob exit"
+        );
         return UPDATE_TOO_BIG;
     }
-    let data = if size == 0 {
-        Vec::new()
+    let data: Arc<[u8]> = if size == 0 {
+        Arc::from([])
     } else {
         // SAFETY: the title passes `size` bytes.
-        unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
+        Arc::from(unsafe { std::slice::from_raw_parts(data, size) })
     };
+    tracing::info!(
+        container = %update.name,
+        blob = %name,
+        bytes = size,
+        hr = format_args!("{:#010x}", hr_hex(S_OK)),
+        "game save: write_blob"
+    );
     update.changes.push((name, Some(data)));
     S_OK
 }
@@ -1006,64 +2083,396 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
+            tracing::info!(
+                container = %update.name,
+                blob = %name,
+                hr = format_args!("{:#010x}", hr_hex(S_OK)),
+                "game save: delete_blob"
+            );
             update.changes.push((name, None));
             S_OK
         }
-        _ => E_INVALIDARG,
+        _ => {
+            tracing::warn!(
+                hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+                "game save: delete_blob exit (invalid arg)"
+            );
+            E_INVALIDARG
+        }
     }
 }
 
+extern "system" fn submit_blocking(_: This, update: *const Update) -> HRESULT {
+    let Some(u) = get(update) else {
+        tracing::warn!(
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: update submitted with no update"
+        );
+        return E_INVALIDARG;
+    };
+    let blobs = u.changes.len();
+    let bytes = u.payload_bytes();
+    tracing::info!(
+        container = %u.name,
+        blobs,
+        bytes,
+        "game save: submit enter"
+    );
+    let hr = u.submit();
+    log_submit(&u.name, blobs, bytes, hr);
+    hr
+}
+
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    // Say every save the title submits and how it ended: an autosave the
-    // title reports as failed must show here whether it reached us at all,
-    // and with which error (quota, disk, size, name clash).
-    match get(update) {
+    let snapshot = get(update).cloned();
+    match &snapshot {
         Some(u) => tracing::info!(
             container = %u.name,
             blobs = u.changes.len(),
-            bytes = u.changes.iter().map(|(_, d)| d.as_ref().map_or(0, Vec::len)).sum::<usize>(),
-            hr = format_args!("{hr:#010x}"),
-            "game save: update submitted"
+            bytes = u.payload_bytes(),
+            block = block as usize,
+            "game save: submit_async enter"
         ),
-        None => tracing::warn!(hr = format_args!("{hr:#010x}"), "game save: update submitted with no update"),
+        None => tracing::warn!(
+            block = block as usize,
+            hr = format_args!("{:#010x}", hr_hex(E_INVALIDARG)),
+            "game save: update submitted with no update"
+        ),
     }
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let begin_hr = schedule_save_async(block, (&raw const SUBMIT).cast(), move || match snapshot {
+        Some(u) => {
+            let blobs = u.changes.len();
+            let bytes = u.payload_bytes();
+            let hr = u.submit();
+            log_submit(&u.name, blobs, bytes, hr);
+            if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+        }
+        None => Err(E_INVALIDARG),
+    });
+    if begin_hr < 0 {
+        tracing::warn!(
+            block = block as usize,
+            hr = format_args!("{:#010x}", hr_hex(begin_hr)),
+            "game save: submit_async begin failed"
+        );
+    }
+    begin_hr
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
-    xasync::XAsyncGetResult(block, (&raw const SUBMIT).cast(), 0, none, none.cast())
+    let hr = xasync::XAsyncGetResult(block, (&raw const SUBMIT).cast(), 0, none, none.cast());
+    if hr < 0 {
+        tracing::warn!(
+            block = block as usize,
+            hr = format_args!("{:#010x}", hr_hex(hr)),
+            "game save: submit_result exit"
+        );
+    } else {
+        tracing::info!(
+            block = block as usize,
+            hr = format_args!("{:#010x}", hr_hex(hr)),
+            "game save: submit_result exit"
+        );
+    }
+    hr
 }
 
 static VTABLE: Methods<30> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    missing::<3> as *const (),         // 0x18 initialize (blocking)
-    initialize_async as *const (),     // 0x20
-    initialize_result as *const (),    // 0x28
-    close_provider as *const (),       // 0x30
-    missing::<7> as *const (),         // 0x38 remaining quota (blocking)
-    quota_async as *const (),          // 0x40
-    quota_result as *const (),         // 0x48
-    missing::<10> as *const (),        // 0x50 delete (blocking)
-    delete_async as *const (),         // 0x58
-    delete_result as *const (),        // 0x60
-    container_info as *const (),       // 0x68
-    enumerate_containers as *const (), // 0x70
-    missing::<15> as *const (),        // 0x78 by name prefix
-    create_container as *const (),     // 0x80
-    close_container as *const (),      // 0x88
-    missing::<18> as *const (),        // 0x90 all blob info
-    enumerate_blobs as *const (),      // 0x98 by name prefix
-    read_blobs as *const (),           // 0xa0
-    read_async as *const (),           // 0xa8
-    read_result as *const (),          // 0xb0
-    create_update as *const (),        // 0xb8
-    close_update as *const (),         // 0xc0
-    write_blob as *const (),           // 0xc8
-    delete_blob as *const (),          // 0xd0
-    missing::<27> as *const (),        // 0xd8 submit (blocking)
-    submit_async as *const (),         // 0xe0
-    submit_result as *const (),        // 0xe8
+    initialize_blocking as *const (),          // 0x18 initialize (blocking)
+    initialize_async as *const (),             // 0x20
+    initialize_result as *const (),            // 0x28
+    close_provider as *const (),               // 0x30
+    quota_blocking as *const (),               // 0x38 remaining quota (blocking)
+    quota_async as *const (),                  // 0x40
+    quota_result as *const (),                 // 0x48
+    delete_blocking as *const (),              // 0x50 delete (blocking)
+    delete_async as *const (),                 // 0x58
+    delete_result as *const (),                // 0x60
+    container_info as *const (),               // 0x68
+    enumerate_containers as *const (),         // 0x70
+    enumerate_containers_by_name as *const (), // 0x78 by name prefix
+    create_container as *const (),             // 0x80
+    close_container as *const (),              // 0x88
+    enumerate_all_blobs as *const (),          // 0x90 all blob info
+    enumerate_blobs as *const (),              // 0x98 by name prefix
+    read_blobs as *const (),                   // 0xa0
+    read_async as *const (),                   // 0xa8
+    read_result as *const (),                  // 0xb0
+    create_update as *const (),                // 0xb8
+    close_update as *const (),                 // 0xc0
+    write_blob as *const (),                   // 0xc8
+    delete_blob as *const (),                  // 0xd0
+    submit_blocking as *const (),              // 0xd8 submit (blocking)
+    submit_async as *const (),                 // 0xe0
+    submit_result as *const (),                // 0xe8
 ]);
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+    use std::ffi::CStr;
+
+    fn unique_dir(tag: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("larp-{tag}-{}-{unique}-{seq}", std::process::id()))
+    }
+
+    #[test]
+    fn blocking_vtable_slots_and_prefix_enumeration_work() {
+        let root = unique_dir("blocking");
+        let provider = give(Provider { root: root.clone() });
+        std::fs::create_dir_all(&root).unwrap();
+
+        let obj: This = &OBJECT;
+        let sarc = CString::new("SARC0015").unwrap();
+        let other = CString::new("Player").unwrap();
+        let display = CString::new("Slot 15").unwrap();
+        let blob_a = CString::new("header").unwrap();
+        let blob_b = CString::new("body").unwrap();
+
+        // Create two containers and submit updates via blocking slot (0xd8).
+        let mut c_sarc: *mut Container = std::ptr::null_mut();
+        assert_eq!(create_container(obj, provider, sarc.as_ptr(), &mut c_sarc), S_OK);
+        let mut u: *mut Update = std::ptr::null_mut();
+        assert_eq!(create_update(obj, c_sarc, display.as_ptr(), &mut u), S_OK);
+        assert_eq!(write_blob(obj, u, blob_a.as_ptr(), b"HDR".as_ptr(), 3), S_OK);
+        assert_eq!(write_blob(obj, u, blob_b.as_ptr(), b"PAYLOAD".as_ptr(), 7), S_OK);
+        assert_eq!(submit_blocking(obj, u), S_OK);
+        close_update(obj, u);
+
+        let mut c_other: *mut Container = std::ptr::null_mut();
+        assert_eq!(create_container(obj, provider, other.as_ptr(), &mut c_other), S_OK);
+        let mut u2: *mut Update = std::ptr::null_mut();
+        assert_eq!(create_update(obj, c_other, std::ptr::null(), &mut u2), S_OK);
+        assert_eq!(write_blob(obj, u2, blob_a.as_ptr(), b"P".as_ptr(), 1), S_OK);
+        assert_eq!(submit_blocking(obj, u2), S_OK);
+        close_update(obj, u2);
+        close_container(obj, c_other);
+
+        // Blocking quota slot (0x38).
+        let mut rem: i64 = 0;
+        assert_eq!(quota_blocking(obj, provider, &mut rem), S_OK);
+        assert!(rem > 0 && (rem as u64) <= QUOTA - 11);
+
+        // Prefix container enumeration slot (0x78).
+        extern "system" fn collect_containers(info: *const ContainerInfo, ctx: *mut c_void) -> bool {
+            // SAFETY: `ctx` points to `Vec<(String, u32, u64)>` alive during the call.
+            let out = unsafe { &mut *ctx.cast::<Vec<(String, u32, u64)>>() };
+            // SAFETY: `info` and `info.name` are valid for the callback duration.
+            let (name, count, size) = unsafe {
+                let info = &*info;
+                (
+                    CStr::from_ptr(info.name).to_string_lossy().into_owned(),
+                    info.blob_count,
+                    info.total_size,
+                )
+            };
+            out.push((name, count, size));
+            true
+        }
+        let mut found_containers: Vec<(String, u32, u64)> = Vec::new();
+        let prefix = CString::new("SARC").unwrap();
+        assert_eq!(
+            enumerate_containers_by_name(
+                obj,
+                provider,
+                prefix.as_ptr(),
+                (&raw mut found_containers).cast(),
+                Some(collect_containers),
+            ),
+            S_OK
+        );
+        assert_eq!(found_containers, vec![("SARC0015".to_owned(), 2, 10)]);
+
+        // All blob info slot (0x90).
+        extern "system" fn collect_blobs(info: *const BlobInfo, ctx: *mut c_void) -> bool {
+            // SAFETY: `ctx` points to `Vec<(String, u32)>` alive during the call.
+            let out = unsafe { &mut *ctx.cast::<Vec<(String, u32)>>() };
+            // SAFETY: `info` and `info.name` are valid for the callback duration.
+            let (name, size) = unsafe {
+                let info = &*info;
+                (
+                    CStr::from_ptr(info.name).to_string_lossy().into_owned(),
+                    info.size,
+                )
+            };
+            out.push((name, size));
+            true
+        }
+        let mut found_blobs: Vec<(String, u32)> = Vec::new();
+        assert_eq!(
+            enumerate_all_blobs(
+                obj,
+                c_sarc,
+                (&raw mut found_blobs).cast(),
+                Some(collect_blobs),
+            ),
+            S_OK
+        );
+        assert_eq!(
+            found_blobs,
+            vec![("body".to_owned(), 7), ("header".to_owned(), 3)]
+        );
+        close_container(obj, c_sarc);
+
+        // Blocking delete slot (0x50).
+        assert_eq!(delete_blocking(obj, provider, sarc.as_ptr()), S_OK);
+        found_containers.clear();
+        assert_eq!(
+            enumerate_containers_by_name(
+                obj,
+                provider,
+                std::ptr::null(),
+                (&raw mut found_containers).cast(),
+                Some(collect_containers),
+            ),
+            S_OK
+        );
+        assert_eq!(found_containers, vec![("Player".to_owned(), 1, 1)]);
+
+        close_provider(obj, provider);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn async_submit_and_read_preserve_fifo_order_when_handles_closed_immediately() {
+        let root = unique_dir("async-fifo");
+        std::fs::create_dir_all(&root).unwrap();
+        let provider = give(Provider { root: root.clone() });
+        let obj: This = &OBJECT;
+        let slot = CString::new("SARC0015").unwrap();
+        let blob_name = CString::new("save").unwrap();
+
+        let mut q = std::ptr::null();
+        assert_eq!(xasync::XTaskQueueCreate(0, 0, &mut q), S_OK);
+
+        let mut c: *mut Container = std::ptr::null_mut();
+        assert_eq!(create_container(obj, provider, slot.as_ptr(), &mut c), S_OK);
+
+        // Submit two async updates back-to-back and close their Update handles
+        // immediately after `submit_async` returns (before completion).
+        let mut b1 = Box::new(AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        });
+        let mut b2 = Box::new(AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        });
+        let mut u1: *mut Update = std::ptr::null_mut();
+        assert_eq!(create_update(obj, c, std::ptr::null(), &mut u1), S_OK);
+        assert_eq!(write_blob(obj, u1, blob_name.as_ptr(), b"first".as_ptr(), 5), S_OK);
+        assert_eq!(submit_async(obj, u1, &mut *b1), S_OK);
+        close_update(obj, u1);
+
+        let mut u2: *mut Update = std::ptr::null_mut();
+        assert_eq!(create_update(obj, c, std::ptr::null(), &mut u2), S_OK);
+        assert_eq!(write_blob(obj, u2, blob_name.as_ptr(), b"second-ver".as_ptr(), 10), S_OK);
+        assert_eq!(submit_async(obj, u2, &mut *b2), S_OK);
+        close_update(obj, u2);
+
+        // Immediately queue an async read and close the Container handle right
+        // after `read_async` returns; FIFO order guarantees it sees "second-ver".
+        let mut b3 = Box::new(AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        });
+        assert_eq!(read_async(obj, c, std::ptr::null(), 0, &mut *b3), S_OK);
+        close_container(obj, c);
+
+        assert_eq!(xasync::XAsyncGetStatus(&mut *b1, true), S_OK);
+        assert_eq!(submit_result(obj, &mut *b1), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut *b2, true), S_OK);
+        assert_eq!(submit_result(obj, &mut *b2), S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut *b3, true), S_OK);
+
+        // First call with too-small buffer returns BUFFER_TOO_SMALL and keeps
+        // the result available for retry.
+        let mut tiny = [0u8; 4];
+        let mut count = 0u32;
+        assert_eq!(
+            read_result(obj, &mut *b3, tiny.len(), tiny.as_mut_ptr(), &mut count),
+            BUFFER_TOO_SMALL
+        );
+
+        let mut buf = vec![0u8; 256];
+        assert_eq!(
+            read_result(obj, &mut *b3, buf.len(), buf.as_mut_ptr(), &mut count),
+            S_OK
+        );
+        assert_eq!(count, 1);
+        // SAFETY: `read_result` populated one 24-byte XGameSaveBlob entry in `buf`.
+        let (got_name, got_data) = unsafe {
+            let name_ptr = buf.as_ptr().cast::<usize>().read_unaligned() as *const c_char;
+            let data_len = buf.as_ptr().add(8).cast::<u32>().read_unaligned() as usize;
+            let data_ptr = buf.as_ptr().add(16).cast::<usize>().read_unaligned() as *const u8;
+            (
+                CStr::from_ptr(name_ptr).to_string_lossy().into_owned(),
+                std::slice::from_raw_parts(data_ptr, data_len).to_vec(),
+            )
+        };
+        assert_eq!(got_name, "save");
+        assert_eq!(got_data, b"second-ver");
+
+        xasync::XTaskQueueCloseHandle(q);
+        close_provider(obj, provider);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn transient_windows_file_lock_recovers_on_read_and_delete() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let root = unique_dir("win-retry");
+        let dir = container_dir(&root, "SARC0015");
+        commit(&dir, 1, "SARC0015", "", &[("blob", Source::Data(b"ok-data"))]).unwrap();
+        let blob_path = dir.join("v1").join("0");
+
+        // Briefly hold the blob file exclusively (share_mode = 0) on another
+        // thread, simulating an antivirus scanner releasing it after ~30 ms.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&blob_path)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(held);
+        });
+
+        let c = Container {
+            name: "SARC0015".into(),
+            dir: dir.clone(),
+        };
+        let blobs = read(&c, None).expect("read should retry past transient lock");
+        releaser.join().unwrap();
+        assert_eq!(blobs, vec![("blob".to_owned(), b"ok-data".to_vec())]);
+
+        // Also hold a normal shared read handle inside `dir` (which blocks
+        // Windows directory rename with ERROR_ACCESS_DENIED!) for ~30 ms, then
+        // verify `delete` retries past it and succeeds.
+        let held_for_rename = std::fs::File::open(&blob_path).unwrap();
+        let releaser2 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(held_for_rename);
+        });
+        assert_eq!(delete(&root, "SARC0015"), S_OK);
+        releaser2.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

@@ -852,9 +852,40 @@ pub fn XAsyncBegin(
         state: Mutex::default(),
         finished: Condvar::new(),
     });
+    // If a previous call at this address already completed and its result was
+    // never collected (e.g. title abandoned it after BUFFER_TOO_SMALL or
+    // cancel, then freed/reused the AsyncBlock memory), clean up the stale
+    // entry so the address is never permanently poisoned with E_INVALIDARG.
+    let stale = {
+        let mut calls = lock(&CALLS);
+        if let Some(existing) = calls.get(&(block as usize)) {
+            if lock(&existing.state).done {
+                calls.remove(&(block as usize))
+            } else {
+                tracing::warn!(
+                    block = block as usize,
+                    "xasync: XAsyncBegin rejected because block already has a call in flight"
+                );
+                return E_INVALIDARG;
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(stale) = stale {
+        tracing::debug!(
+            block = block as usize,
+            "xasync: cleaning up abandoned completed call at reused AsyncBlock address"
+        );
+        stale.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+    }
     {
         let mut calls = lock(&CALLS);
         if calls.contains_key(&(block as usize)) {
+            tracing::warn!(
+                block = block as usize,
+                "xasync: XAsyncBegin lost race on reused AsyncBlock address"
+            );
             return E_INVALIDARG;
         }
         let (status, size) = words(block);
@@ -1123,16 +1154,18 @@ pub fn finished_with(
     hr
 }
 
-/// Like [`finished_with`], but the result comes from `work`, run on a
-/// thread of ours; the call stays pending until it returns (a dialog, say).
-pub fn pending_with(
+/// Like [`finished_with`], but the result comes from `work`, scheduled via
+/// `schedule` (such as a dedicated FIFO worker or a fresh thread); the call
+/// stays pending until `work` returns, so the completion callback never runs
+/// synchronously before the initiating `*Async` API returns.
+pub fn pending_with_scheduler(
     block: *mut AsyncBlock,
     identity: *const c_void,
     work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
+    schedule: impl FnOnce(Box<dyn FnOnce() + Send>),
 ) -> HRESULT {
-    type WorkFn = Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>;
     struct PendingData {
-        inner: Mutex<(Option<WorkFn>, Vec<u8>)>,
+        result: Mutex<Vec<u8>>,
         cleaned: AtomicBool,
     }
     extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
@@ -1142,62 +1175,75 @@ pub fn pending_with(
         let state = data.context.cast::<PendingData>();
         match op {
             OP_CLEANUP => {
-                // SAFETY: owned `Arc` reference from `pending_with`.
+                // SAFETY: owned `Arc` reference from `pending_with_scheduler`.
                 let arc = unsafe { Arc::from_raw(state) };
                 arc.cleaned.store(true, Ordering::Release);
             }
-            OP_BEGIN => {
-                // SAFETY: `state` is alive while `OP_BEGIN` runs; increment
-                // before handing an owned `Arc` to the worker thread so
-                // cancellation (`OP_CLEANUP`) cannot free it underneath us.
-                let worker_state = unsafe {
-                    Arc::increment_strong_count(state);
-                    Arc::from_raw(state)
-                };
-                let work = worker_state.inner.lock().unwrap_or_else(|e| e.into_inner()).0.take();
-                let (block, context) = (data.block as usize, Arc::as_ptr(&worker_state) as usize);
-                std::thread::spawn(move || {
-                    larp_tracy::thread_name("xasync: asynchronous work");
-                    // (Its completion can run the title's callback on this thread.)
-                    super::placement::title_thread();
-                    let result = work.map_or(Err(E_ABORT), |work| work());
-                    if worker_state.cleaned.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let (hr, len) = match &result {
-                        Ok(bytes) => (S_OK, bytes.len()),
-                        Err(hr) => (*hr, 0),
-                    };
-                    if let Ok(bytes) = result {
-                        worker_state.inner.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
-                    }
-                    // `worker_state` stays alive across `complete_with_context`,
-                    // so `context` cannot alias a newer call at the same `block`.
-                    complete_with_context(block as *mut AsyncBlock, context, hr, len);
-                });
-            }
             // SAFETY: as above; the runtime checked the buffer's size.
             OP_GET_RESULT => unsafe {
-                let inner = (*state).inner.lock().unwrap_or_else(|e| e.into_inner());
+                let bytes = (*state).result.lock().unwrap_or_else(|e| e.into_inner());
                 data.buffer
                     .cast::<u8>()
-                    .copy_from(inner.1.as_ptr(), inner.1.len());
+                    .copy_from(bytes.as_ptr(), bytes.len());
             },
             _ => {}
         }
         S_OK
     }
     let state = Arc::new(PendingData {
-        inner: Mutex::new((Some(Box::new(work)), Vec::new())),
+        result: Mutex::new(Vec::new()),
         cleaned: AtomicBool::new(false),
     });
+    let worker_state = Arc::clone(&state);
     let context = Arc::into_raw(state);
-    let hr = XAsyncBegin(block, context.cast_mut().cast(), identity, std::ptr::null(), Some(provider));
+    let expected_context = context as usize;
+    let hr = XAsyncBegin(
+        block,
+        context.cast_mut().cast(),
+        identity,
+        std::ptr::null(),
+        Some(provider),
+    );
     if hr < 0 {
         // SAFETY: refused before the call existed; still ours.
         drop(unsafe { Arc::from_raw(context) });
+        return hr;
     }
-    hr
+    let block_addr = block as usize;
+    schedule(Box::new(move || {
+        let result = work();
+        if worker_state.cleaned.load(Ordering::Acquire) {
+            return;
+        }
+        let (hr, len) = match &result {
+            Ok(bytes) => (S_OK, bytes.len()),
+            Err(hr) => (*hr, 0),
+        };
+        if let Ok(bytes) = result {
+            *worker_state.result.lock().unwrap_or_else(|e| e.into_inner()) = bytes;
+        }
+        // `worker_state` stays alive across `complete_with_context`, so
+        // `expected_context` cannot alias a newer call at the same `block`.
+        complete_with_context(block_addr as *mut AsyncBlock, expected_context, hr, len);
+    }));
+    S_OK
+}
+
+/// Like [`finished_with`], but the result comes from `work`, run on a
+/// thread of ours; the call stays pending until it returns (a dialog, say).
+pub fn pending_with(
+    block: *mut AsyncBlock,
+    identity: *const c_void,
+    work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
+) -> HRESULT {
+    pending_with_scheduler(block, identity, work, |job| {
+        std::thread::spawn(move || {
+            larp_tracy::thread_name("xasync: asynchronous work");
+            // (Its completion can run the title's callback on this thread.)
+            super::placement::title_thread();
+            job();
+        });
+    })
 }
 
 /// The result of a call begun with [`finished_with`] for `identity`, as a
@@ -2323,6 +2369,61 @@ mod tests {
             completer.join().unwrap();
             assert_eq!(hr, terminal, "round {round}: wait=true must never return E_PENDING");
         }
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn reusing_async_block_after_abandoned_completed_result_succeeds() {
+        let q = manual_queue();
+        let identity1 = 0x4444usize as *const c_void;
+        let identity2 = 0x5555usize as *const c_void;
+        let mut block = Box::new(AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        });
+
+        // Complete a call with non-empty result, fail with a small buffer, then
+        // abandon the block without collecting the result (or cancel after completion).
+        assert_eq!(
+            finished_with(&mut *block, identity1, Ok(vec![10, 20, 30, 40])),
+            S_OK
+        );
+        let mut tiny = [0u8; 1];
+        assert_eq!(
+            XAsyncGetResult(
+                &mut *block,
+                identity1,
+                tiny.len(),
+                tiny.as_mut_ptr().cast(),
+                std::ptr::null_mut(),
+            ),
+            E_NOT_SUFFICIENT_BUFFER
+        );
+        XAsyncCancel(&mut *block);
+
+        // Reusing the exact same AsyncBlock memory must clean up the stale
+        // entry and succeed instead of returning E_INVALIDARG forever.
+        block.internal = [0; 4];
+        assert_eq!(
+            finished_with(&mut *block, identity2, Ok(vec![77, 88])),
+            S_OK
+        );
+        let mut out = [0u8; 2];
+        let mut used = 0usize;
+        assert_eq!(
+            XAsyncGetResult(
+                &mut *block,
+                identity2,
+                out.len(),
+                out.as_mut_ptr().cast(),
+                &mut used,
+            ),
+            S_OK
+        );
+        assert_eq!(used, 2);
+        assert_eq!(out, [77, 88]);
         XTaskQueueCloseHandle(q);
     }
 }
