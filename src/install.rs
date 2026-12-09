@@ -25,7 +25,28 @@ pub const FSR_RELEASE_API: &str =
 pub const FSR_RELEASES_LIST_API: &str =
     "https://api.github.com/repos/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases?per_page=10";
 
-const USER_AGENT: &str = "larp-launcher/0.1 (+https://github.com/paulotoddy234-coder/larp-pascal-gtx1050ti)";
+/// Direct, non-rate-limited download base for this project's latest release assets.
+const LARP_LATEST_DOWNLOAD: &str =
+    "https://github.com/paulotoddy234-coder/larp-pascal-gtx1050ti/releases/latest/download/";
+
+/// Known FidelityFX release with prebuilt DX12 DLLs, used when the API is unavailable.
+const FSR_FALLBACK_TAG: &str = "v2.3.0";
+const FSR_FALLBACK_ZIP: &str = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/download/v2.3.0/FidelityFX-Samples-v2.3.0-prebuilt.zip";
+
+/// The latest release described without the API: the asset names this launcher needs,
+/// each with its direct download link (checked against SHA256SUMS.txt as usual).
+fn direct_larp_release() -> GitHubRelease {
+    let asset = |name: &str| GitHubAsset {
+        name: name.to_string(),
+        browser_download_url: format!("{LARP_LATEST_DOWNLOAD}{name}"),
+    };
+    GitHubRelease {
+        tag_name: "latest".to_string(),
+        assets: vec![asset("SHA256SUMS.txt"), asset("larp.exe"), asset("shader-replace.zip")],
+    }
+}
+
+const USER_AGENT: &str ="larp-launcher/0.1 (+https://github.com/paulotoddy234-coder/larp-pascal-gtx1050ti)";
 
 /// Installation parameters passed to the background worker thread.
 #[derive(Debug, Clone)]
@@ -200,13 +221,18 @@ fn run_install(
     }));
     send(InstallEvent::Progress(0.08));
 
-    let release: GitHubRelease = fetch_json(&agent, LARP_RELEASE_API).map_err(|e| {
-        if en {
-            format!("Failed to query larp-pascal-gtx1050ti latest release: {e}")
-        } else {
-            format!("Falha ao consultar o release mais recente de larp-pascal-gtx1050ti: {e}")
+    // The REST API allows only 60 anonymous calls an hour per IP address (shared by
+    // everyone behind the same router or CGNAT), so a 403 there is common. The
+    // `releases/latest/download/<name>` links are not rate-limited: fall back to them.
+    let release: GitHubRelease = match fetch_json(&agent, LARP_RELEASE_API) {
+        Ok(r) => r,
+        Err(e) => {
+            send(InstallEvent::Log(format!(
+                "GitHub API unavailable ({e}); using the direct release download links."
+            )));
+            direct_larp_release()
         }
-    })?;
+    };
     send(InstallEvent::Log(format!(
         "Release found: {} ({} assets)",
         release.tag_name,
@@ -753,6 +779,14 @@ fn download_and_extract_fsr(
             candidates.extend(list);
         }
     }
+    // API rate-limited or down: use a known release with prebuilt DLLs.
+    candidates.push(GitHubRelease {
+        tag_name: FSR_FALLBACK_TAG.to_string(),
+        assets: vec![GitHubAsset {
+            name: "FidelityFX-Samples-v2.3.0-prebuilt.zip".to_string(),
+            browser_download_url: FSR_FALLBACK_ZIP.to_string(),
+        }],
+    });
 
     let (tag, asset) = candidates
         .iter()
