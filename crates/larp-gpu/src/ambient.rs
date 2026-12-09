@@ -50,6 +50,10 @@
 //! `LARP_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //! `LARP_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
 //! stand-in's light coming back to it ([`once`]).
+//! `LARP_AMBIENT_SKY=<strength>` (unset or `0`: off, capped at `4.0`):
+//! opt-in outdoor sky-light floor for the estimate, combining visible sky
+//! cells and `CS_RayMiss` sky radiance, weighted by outdoor visibility,
+//! upward hemisphere orientation, and depth AO (`open`).
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `LARP_AMBIENT_AIR`
@@ -426,8 +430,12 @@ cbuffer Set : register(b0) {
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are, from SHARES on the share of the title's own
-// light at each of the 25 places of a cell the keep reads (x; y: written).
+// light at each of the 25 places of a cell the keep reads (x; y: written),
+// followed by outdoor sky state slots used when `LARP_AMBIENT_SKY` is enabled.
 #define SHARES (2 * CELLS + 1)
+#define SKY_STATE_SLOT (SHARES + 25 * CELLS)
+#define SKY_MISS_SLOT (SKY_STATE_SLOT + 1)
+#define SKY_META_SLOT (SKY_STATE_SLOT + 2)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -438,6 +446,12 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 // leaving the view no longer darkens the room at once.
 #ifndef HOLD
 #define HOLD 0.0
+#endif
+#ifndef SKY
+#define SKY 0.0
+#endif
+#ifndef SKY_ON
+#define SKY_ON 0
 #endif
 static const float MEAN_SHARE = HOLD > 0.0 ? HOLD : 0.2;
 
@@ -498,6 +512,170 @@ void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
     cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+}
+#endif
+
+#ifdef SKY_MISS
+RWTexture2D<float3> reflected : register(u0);
+groupshared float4 sh_miss[64];
+// Sample the sky cube-map radiance that `CS_RayMiss` wrote into `reflected`
+// before `bound_light`/`reflect_light` overwrites it (used outdoors when
+// `LARP_AMBIENT_SKY` is enabled).
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void sky_miss(uint3 tid3 : SV_GroupThreadID, uint tid : SV_GroupIndex) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    float3 c = 0.0;
+    float valid = 0.0;
+    if (w > 0 && h > 0) {
+        uint2 p = min(uint2((float2(tid3.xy) + 0.5) * float2(w, h) / 8.0), uint2(w - 1, h - 1));
+        float3 s = reflected[p];
+        bool ok = !(any(isnan(s)) || any(isinf(s)));
+        s = ok ? max(s, 0.0) : 0.0;
+        float l = dot(s, LUMA);
+        if (ok && l > 1e-5) {
+            // Soft-cap direct sun-disc spikes so diffuse sky-dome colour dominates.
+            c = s / max(1.0, l / 12.0);
+            valid = 1.0;
+        }
+    }
+    sh_miss[tid] = float4(c, valid);
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint stride = 32; stride > 0; stride >>= 1) {
+        if (tid < stride) sh_miss[tid] += sh_miss[tid + stride];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid == 0 && sh_miss[0].a >= 4.0) {
+        float3 now = sh_miss[0].rgb / sh_miss[0].a;
+        float4 was = cells[SKY_MISS_SLOT];
+        cells[SKY_MISS_SLOT] = float4(was.a > 0.0 ? lerp(was.rgb, now, 0.12) : now, 1.0);
+    }
+}
+#endif
+
+#ifdef SKY_EVAL
+groupshared float4 sh_sky_a[64];
+groupshared float4 sh_sky_b[64];
+// Estimate outdoorness, sky-dome irradiance (combining visible sky cells in
+// `CS_CacheScreenSpaceRadiance` and the `CS_RayMiss` sky-cube fallback), and
+// bright-surface RMS luminance across the 64x36 cell grid.
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void sky_eval(uint tid : SV_GroupIndex) {
+    float3 sky_sum = 0.0;
+    float sky_lit_n = 0.0;
+    float sky_n = 0.0;
+    float upper_far = 0.0;
+    float surf_l2 = 0.0;
+    float surf_n = 0.0;
+    for (uint i = tid; i < CELLS; i += 64) {
+        float3 rad = cells[i].rgb;
+        bool ok = !(any(isnan(rad)) || any(isinf(rad)));
+        rad = ok ? max(rad, 0.0) : 0.0;
+        float l = dot(rad, LUMA);
+        float z = cells[CELLS + 1 + i].z;
+        if ((i / CX) < (CY / 2) && z >= 25.0) {
+            upper_far += 1.0;
+        }
+        if (z >= 999.0) {
+            sky_n += 1.0;
+            if (l > 1e-5) {
+                // Soft-cap direct sun glare so the sky dome colour dominates.
+                sky_sum += rad / max(1.0, l / 4.0);
+                sky_lit_n += 1.0;
+            }
+        } else {
+            float cl = min(l, 2.0);
+            surf_l2 += cl * cl;
+            surf_n += 1.0;
+        }
+    }
+    sh_sky_a[tid] = float4(sky_sum, sky_lit_n);
+    sh_sky_b[tid] = float4(sky_n, upper_far, surf_l2, surf_n);
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint stride = 32; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sh_sky_a[tid] += sh_sky_a[tid + stride];
+            sh_sky_b[tid] += sh_sky_b[tid + stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid == 0 && cells[CELLS].a != 0.0) {
+        float3 tot_sky_sum = sh_sky_a[0].rgb;
+        float tot_sky_lit = sh_sky_a[0].a;
+        float tot_sky_n = sh_sky_b[0].x;
+        float tot_upper_far = sh_sky_b[0].y;
+        float tot_surf_l2 = sh_sky_b[0].z;
+        float tot_surf_n = sh_sky_b[0].w;
+
+        float sky_frac = tot_sky_n / float(CELLS);
+        float upper_far_frac = tot_upper_far / float(CELLS / 2);
+        float bright_rms_now = sqrt(tot_surf_l2 / max(tot_surf_n, 1.0));
+
+        // Require actual sky pixels (`z >= 999m`) to raise `outdoor` so large
+        // closed interiors (warehouses/halls with far walls under a roof) stay
+        // at 0. Once outdoors, hold slowly while the upper half still sees
+        // open outdoor distances (`>= 25m`), and decay promptly indoors.
+        float sky_now = smoothstep(0.02, 0.10, sky_frac);
+        float4 was_sky = cells[SKY_STATE_SLOT];
+        float4 was_meta = cells[SKY_META_SLOT];
+        float decay_rate = upper_far_frac > 0.15 ? 0.01 : 0.05;
+        float out_rate = sky_now > was_sky.a ? 0.20 : decay_rate;
+        float outdoor = (was_meta.w > 0.0) ? lerp(was_sky.a, sky_now, out_rate) : sky_now;
+        float bright_rms = (was_meta.w > 0.0) ? lerp(was_meta.x, bright_rms_now, 0.06) : bright_rms_now;
+
+        // Visible sky cells only count when at least half of sky-depth cells
+        // carry non-zero radiance (guards against silhouette bleed if the
+        // radiance buffer leaves sky pixels black).
+        bool has_vis = (sky_frac > 0.02) && (tot_sky_lit >= max(8.0, tot_sky_n * 0.5));
+        float3 vis_sky = has_vis ? (tot_sky_sum / max(tot_sky_lit, 1.0)) : 0.0;
+        float vis_l = dot(vis_sky, LUMA);
+
+        // `CS_RayMiss` carries the sky cube map even indoors (at boosted indoor
+        // auto-exposure), so only ingest it while actual sky pixels confirm an
+        // outdoor view.
+        float4 miss_cell = cells[SKY_MISS_SLOT];
+        bool has_miss = (sky_frac > 0.02) && (miss_cell.a > 0.0);
+        float3 miss_sky = has_miss ? max(miss_cell.rgb, 0.0) : 0.0;
+        float miss_l = dot(miss_sky, LUMA);
+
+        float3 raw_sky = 0.0;
+        bool have_sky = false;
+        if (has_vis && has_miss) {
+            float w_vis = vis_l / max(vis_l + miss_l, 1e-5);
+            raw_sky = lerp(miss_sky, vis_sky, w_vis);
+            have_sky = true;
+        } else if (has_vis) {
+            raw_sky = vis_sky;
+            have_sky = true;
+        } else if (has_miss) {
+            raw_sky = miss_sky;
+            have_sky = true;
+        }
+
+        float3 sky_rgb = was_sky.rgb;
+        float sky_valid = was_meta.z;
+        if (have_sky) {
+            // Smooth Reinhard-like compression keeps daytime sky irradiance in
+            // a safe ~0.5-1.1 range (below the ~2.0 blowout point) while
+            // staying linear for dark night skies.
+            float rl = dot(raw_sky, LUMA);
+            float comp_l = rl / (1.0 + rl * 0.65);
+            float3 comp_sky = raw_sky * (comp_l / max(rl, 1e-6));
+            if (comp_l > 1e-4) {
+                float3 chroma = clamp(comp_sky / comp_l, 0.55, 1.45);
+                comp_sky = lerp(float3(1.0, 1.0, 1.0), chroma, 0.65) * comp_l;
+            }
+            sky_rgb = (sky_valid > 0.5) ? lerp(sky_rgb, comp_sky, 0.08) : comp_sky;
+            sky_valid = 1.0;
+        }
+
+        cells[SKY_STATE_SLOT] = float4(sky_rgb, outdoor);
+        cells[SKY_META_SLOT] = float4(bright_rms, sky_frac, sky_valid, 1.0);
+    }
 }
 #endif
 
@@ -770,6 +948,34 @@ void raise(uint3 at : SV_DispatchThreadID) {
         ? min(FLOOR, max(min(FLOOR, 0.02), room_luma * 0.25))
         : 0.0;
     float3 floor_light = floor_tint * (adaptive_floor * open);
+#if SKY_ON
+    // Outdoor sky hemisphere floor (`LARP_AMBIENT_SKY=<strength>`):
+    // Without RT, shadowed outdoor ground and foliage lose sky-dome light
+    // because nearby shadowed cells dominate `gather` and `adaptive_floor` is
+    // capped for dark interiors. Lift the floor by the smoothed outdoor sky
+    // estimate weighted by depth AO (`open`) and hemisphere orientation
+    // (`0.5 + 0.5 * n.y`), leaving interiors (`outdoor == 0`) and night
+    // (`sky_col ~ 0`) untouched.
+    float4 sky_state = cells[SKY_STATE_SLOT];
+    float outdoor = saturate(sky_state.a);
+    if (outdoor > 1e-3) {
+        float3 sky_col = max(sky_state.rgb, 0.0);
+        // Exact Lambertian uniform-hemisphere factor (1.0 upward, 0.5 vertical),
+        // with a 0.22 minimum so thin foliage blades with noisy depth normals do
+        // not speckle black while overhangs still stay shaded.
+        float hemi = lerp(0.22, 1.0, saturate(0.5 + 0.5 * n.y));
+        // Scene-luminance relative fallback when neither visible sky nor
+        // `CS_RayMiss` has produced a sky measurement yet (`sky_valid == 0`).
+        float4 sky_meta = cells[SKY_META_SLOT];
+        float3 sky_base = sky_col;
+        if (sky_meta.z < 0.5) {
+            float rel_luma = min(max(room_luma, sky_meta.x * 0.65) * 0.65, 0.85);
+            sky_base = floor_tint * rel_luma;
+        }
+        float3 sky_floor = sky_base * (SKY * outdoor * hemi * open);
+        floor_light = max(floor_light, sky_floor);
+    }
+#endif
     found = (isnan(found) || isinf(found)) ? floor_light : max(found, floor_light);
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
@@ -823,7 +1029,8 @@ const LEAST: usize = 13;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
+// Includes 4 trailing float4 slots for outdoor sky-light state (`SKY_*_SLOT`).
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 4) * 16;
 // Includes the readiness element at POINTS_READY in the shaders.
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
@@ -849,6 +1056,30 @@ fn floor_level() -> f32 {
     })
 }
 
+/// Outdoor sky-light floor strength (`LARP_AMBIENT_SKY=<strength>`; off by
+/// default, capped at 4.0). Opt-in knob for A/B testing non-RT daytime outdoor
+/// shadows; planned to either promote a validated default for `!crate::rt::on()`
+/// or be removed after hardware verification.
+fn parse_sky(value: &str) -> f32 {
+    value
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |v| v.min(4.0))
+}
+
+fn sky_level() -> f32 {
+    static SKY: OnceLock<f32> = OnceLock::new();
+    *SKY.get_or_init(|| {
+        let level = std::env::var("LARP_AMBIENT_SKY").ok().map_or(0.0, |v| parse_sky(&v));
+        if level > 0.0 {
+            tracing::info!(level, "outdoor sky-light floor enabled for indirect stand-in (LARP_AMBIENT_SKY)");
+        }
+        level
+    })
+}
+
 fn air_room_asked() -> bool {
     match std::env::var_os("LARP_AMBIENT_AIR_ROOM") {
         Some(v) => v == "1",
@@ -867,6 +1098,9 @@ struct Pass {
     reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the others stand all the same).
     bound: Option<ID3D12PipelineState>,
+    /// `None` when `LARP_AMBIENT_SKY` is off (or failed to compile).
+    sky_eval: Option<ID3D12PipelineState>,
+    sky_miss: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -877,9 +1111,16 @@ unsafe impl Sync for Pass {}
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
+    let sky = sky_level();
+    let sky_on = u32::from(sky > 0.0);
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(
-            &format!("#define {part}\n#define HOLD {:?}\n#define FLOOR {:?}\n{SOURCE}", hold(), floor_level()),
+            &format!(
+                "#define {part}\n#define HOLD {:?}\n#define FLOOR {:?}\n#define SKY {:?}\n#define SKY_ON {sky_on}\n{SOURCE}",
+                hold(),
+                floor_level(),
+                sky
+            ),
             entry,
             s!("cs_5_1"),
         )?;
@@ -906,6 +1147,20 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let bound = pipeline("BOUND", s!("bound_light"))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
         .ok();
+    let sky_eval = (sky > 0.0)
+        .then(|| {
+            pipeline("SKY_EVAL", s!("sky_eval"))
+                .inspect_err(|e| tracing::warn!(error = %e, "no outdoor sky evaluator pass"))
+                .ok()
+        })
+        .flatten();
+    let sky_miss = (sky > 0.0)
+        .then(|| {
+            pipeline("SKY_MISS", s!("sky_miss"))
+                .inspect_err(|e| tracing::warn!(error = %e, "no outdoor sky miss sampler pass"))
+                .ok()
+        })
+        .flatten();
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -917,6 +1172,8 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         air,
         reflect,
         bound,
+        sky_eval,
+        sky_miss,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -1290,6 +1547,11 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        if let Some(sky_miss) = &pass.sky_miss {
+            l.SetPipelineState(sky_miss);
+            l.Dispatch(1, 1, 1);
+            uav_barrier(l);
+        }
         l.SetPipelineState(bound);
         l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
         uav_barrier(l);
@@ -1373,11 +1635,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
+                    if let Some(sky_eval) = &pass.sky_eval {
+                        run(sky_eval, 1, 1, 1);
+                    }
                     run(&pass.gather, 10, 12, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
+                if let Some(sky_miss) = &pass.sky_miss {
+                    run(sky_miss, 1, 1, 1);
+                }
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
                 run(&pass.place, 8, 9, 1);
@@ -1403,6 +1671,9 @@ mod tests {
             ("PLACE", s!("place")),
             ("GATHER", s!("gather")),
             ("RAISE", s!("raise")),
+            ("RAISE\n#define SKY 1.0\n#define SKY_ON 1", s!("raise")),
+            ("SKY_EVAL\n#define SKY 1.0\n#define SKY_ON 1", s!("sky_eval")),
+            ("SKY_MISS\n#define SKY 1.0\n#define SKY_ON 1", s!("sky_miss")),
             ("AIR", s!("clear_air")),
             ("AIR\n#define AIR_ROOM", s!("clear_air")),
             ("REFLECT", s!("reflect_light")),
@@ -1485,6 +1756,86 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn parse_sky_settings() {
+        for value in ["", "0", "off", "-1", "nan", "inf", "abc"] {
+            assert_eq!(parse_sky(value), 0.0, "{value}");
+        }
+        assert_eq!(parse_sky(" 0.8 "), 0.8);
+        assert_eq!(parse_sky("1.0"), 1.0);
+        assert_eq!(parse_sky("10.0"), 4.0);
+    }
+
+    /// Outdoor sky-light floor math (`sky_eval` + `raise`): lifts daytime
+    /// shadowed outdoor ground weighted by upward normal and AO, while keeping
+    /// dark interiors, large closed halls, and night scenes with streetlights
+    /// untouched.
+    #[test]
+    fn sky_floor_daytime_indoor_night_behavior() {
+        let luma = [0.2126f32, 0.7152, 0.0722];
+        let dot_luma = |rgb: [f32; 3]| rgb[0] * luma[0] + rgb[1] * luma[1] + rgb[2] * luma[2];
+        let smoothstep = |e0: f32, e1: f32, x: f32| {
+            let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let compress_sky = |raw: [f32; 3]| {
+            let rl = dot_luma(raw);
+            let comp_l = rl / (1.0 + rl * 0.65);
+            let scale = comp_l / rl.max(1e-6);
+            let mut comp = [raw[0] * scale, raw[1] * scale, raw[2] * scale];
+            if comp_l > 1e-4 {
+                for ch in &mut comp {
+                    let chroma = (*ch / comp_l).clamp(0.55, 1.45);
+                    *ch = (1.0 + (chroma - 1.0) * 0.65) * comp_l;
+                }
+            }
+            comp
+        };
+        let eval_sky_floor = |sky_strength: f32, sky_frac: f32, raw_sky: Option<[f32; 3]>, ny: f32, open: f32| {
+            if sky_strength <= 0.0 {
+                return [0.0; 3];
+            }
+            let outdoor = smoothstep(0.02, 0.10, sky_frac);
+            if outdoor <= 1e-3 {
+                return [0.0; 3];
+            }
+            let sky_col = raw_sky.map(compress_sky).unwrap_or([0.0; 3]);
+            let hemi = 0.22 + (1.0 - 0.22) * (0.5 + 0.5 * ny).clamp(0.0, 1.0);
+            let s = sky_strength * outdoor * hemi * open;
+            [sky_col[0] * s, sky_col[1] * s, sky_col[2] * s]
+        };
+
+        // Default off: exact zero contribution everywhere.
+        let off = eval_sky_floor(0.0, 0.25, Some([0.8, 1.1, 1.5]), 1.0, 1.0);
+        assert_eq!(off, [0.0; 3]);
+
+        // Daytime outdoors: shadowed upward ground gets plausible sky irradiance (~0.4-0.9),
+        // stronger than vertical walls and much stronger than undersides.
+        let day_sky = [0.6, 0.95, 1.4];
+        let ground = dot_luma(eval_sky_floor(1.0, 0.20, Some(day_sky), 0.95, 1.0));
+        let plants = dot_luma(eval_sky_floor(1.0, 0.20, Some(day_sky), 0.5, 0.65));
+        let wall = dot_luma(eval_sky_floor(1.0, 0.20, Some(day_sky), 0.0, 0.9));
+        let under = dot_luma(eval_sky_floor(1.0, 0.20, Some(day_sky), -0.95, 0.6));
+        assert!((0.40..=0.85).contains(&ground), "ground sky floor {ground} out of daytime range");
+        assert!(plants > 0.20 && plants < ground, "plants {plants} vs ground {ground}");
+        assert!(wall < ground && under < wall, "expected ground {ground} > wall {wall} > under {under}");
+
+        // Daytime indoor room (and closed warehouse): no sky pixels -> zero sky floor even if
+        // CS_RayMiss reads boosted indoor-exposed sky [15, 20, 30].
+        let indoor = dot_luma(eval_sky_floor(1.0, 0.0, Some([15.0, 20.0, 30.0]), 1.0, 1.0));
+        assert_eq!(indoor, 0.0);
+        let small_window = dot_luma(eval_sky_floor(1.0, 0.015, Some([15.0, 20.0, 30.0]), 1.0, 1.0));
+        assert_eq!(small_window, 0.0);
+
+        // Outdoors at night: sky dome is dark even if streetlights are on screen.
+        let night = dot_luma(eval_sky_floor(1.0, 0.25, Some([0.01, 0.015, 0.03]), 1.0, 1.0));
+        assert!(night < 0.04, "night sky floor {night} should stay dark");
+
+        // Extreme near-sun glare stays compressed below blowout (~2.0).
+        let glare = dot_luma(eval_sky_floor(1.0, 0.30, Some([12.0, 12.0, 12.0]), 1.0, 1.0));
+        assert!(glare < 1.55, "compressed sky glare {glare} must stay below blowout");
+    }
 
     #[test]
     fn v100_ambient_pipeline_test() {
