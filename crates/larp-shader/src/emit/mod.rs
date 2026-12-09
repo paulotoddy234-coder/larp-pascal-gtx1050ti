@@ -124,7 +124,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
+pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
 pub use mesh_emu::{INDIRECT_SLOT_MAP_FLAG, MeshEmu, MeshOutput, unpack_vertex_shader};
 pub use rect::rect_list_gs;
 pub use shader::{

@@ -28,9 +28,9 @@ use std::sync::{Mutex, OnceLock};
 
 /// Block size: small enough that a miss reads little past what was asked
 /// (a failing drive pays per byte), large enough to keep the file count low.
-const BLOCK: u64 = 256 << 10;
+const BLOCK: u64 = 64 << 10;
 /// Blocks waiting to be written at most (16 MiB of RAM at most).
-const QUEUE: usize = 64;
+const QUEUE: usize = 256;
 
 struct Cache {
     dir: PathBuf,
