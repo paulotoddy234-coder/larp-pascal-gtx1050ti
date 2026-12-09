@@ -1015,6 +1015,19 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
     let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+    // Say every save the title submits and how it ended: an autosave the
+    // title reports as failed must show here whether it reached us at all,
+    // and with which error (quota, disk, size, name clash).
+    match get(update) {
+        Some(u) => tracing::info!(
+            container = %u.name,
+            blobs = u.changes.len(),
+            bytes = u.changes.iter().map(|(_, d)| d.as_ref().map_or(0, Vec::len)).sum::<usize>(),
+            hr = format_args!("{hr:#010x}"),
+            "game save: update submitted"
+        ),
+        None => tracing::warn!(hr = format_args!("{hr:#010x}"), "game save: update submitted with no update"),
+    }
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
