@@ -373,6 +373,9 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
         init()
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    if made_here {
+        crate::hitch::note_shader_translate(ns / 1000);
+    }
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
     t.as_ref()
 }

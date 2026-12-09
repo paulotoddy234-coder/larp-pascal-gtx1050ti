@@ -1304,6 +1304,103 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Parses `LARP_ASYNC_SWEEP` (`"1"` enables background sweeps, off by default).
+fn parse_async_sweep(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// Whether `Host::sweep` offloads periodic descriptor/shadow/upload sweeps to a
+/// low-priority background thread (`LARP_ASYNC_SWEEP=1`, opt-in, off by default).
+fn async_sweep_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_async_sweep(std::env::var("LARP_ASYNC_SWEEP").ok().as_deref());
+        if on {
+            tracing::info!("submissions: periodic sweep offloaded to background thread via LARP_ASYNC_SWEEP=1");
+        }
+        on
+    })
+}
+
+/// Wakes the lazily spawned low-priority `larp-sweep` worker thread to run
+/// [`sweep`] off the `ExecuteCommandLists` path. Returns `false` if the worker
+/// could not be spawned (caller falls back to synchronous sweep).
+fn wake_async_sweep(
+    swept: &'static std::sync::atomic::AtomicU64,
+    sweeping: &'static std::sync::atomic::AtomicBool,
+) -> bool {
+    static SIGNAL: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    let started = *STARTED.get_or_init(|| {
+        let spawned = std::thread::Builder::new()
+            .name("larp-sweep".into())
+            .spawn(move || {
+                frame_thread();
+                // SAFETY: pseudo-handle is valid for the current thread;
+                // keep periodic cleanup below title and submit threads.
+                unsafe {
+                    windows_sys::Win32::System::Threading::SetThreadPriority(
+                        windows_sys::Win32::System::Threading::GetCurrentThread(),
+                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                    );
+                }
+                loop {
+                    {
+                        let mut pending = SIGNAL.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*pending {
+                            let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+                            pending = SIGNAL.1.wait(pending).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *pending = false;
+                    }
+                    if let Some(_guard) = try_enter_sweep(sweeping) {
+                        sweep();
+                        swept.store(now_ms(), Ordering::Relaxed);
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "submissions: no larp-sweep thread; falling back to synchronous sweep");
+                false
+            }
+        }
+    });
+    if !started {
+        return false;
+    }
+    let mut pending = SIGNAL.0.lock().unwrap_or_else(|e| e.into_inner());
+    if !*pending {
+        *pending = true;
+        SIGNAL.1.notify_one();
+    }
+    true
+}
+
+#[cfg(test)]
+mod async_sweep_tests {
+    use super::parse_async_sweep;
+
+    #[test]
+    fn async_sweep_flag_defaults_off_and_accepts_one() {
+        assert!(!parse_async_sweep(None));
+        assert!(!parse_async_sweep(Some("")));
+        assert!(!parse_async_sweep(Some("0")));
+        assert!(!parse_async_sweep(Some("true")));
+        assert!(parse_async_sweep(Some("1")));
+        assert!(parse_async_sweep(Some(" 1 ")));
+    }
+
+    #[test]
+    fn hitch_detector_and_sparse_unmap_budget_invariants_hold() {
+        crate::hitch::verify_all_invariants();
+        assert_eq!(crate::sparse::parse_unmap_budget(None), None);
+        assert_eq!(crate::sparse::parse_unmap_budget(Some("0")), None);
+        assert_eq!(crate::sparse::parse_unmap_budget(Some(" 4 ")), Some(4));
+    }
+}
+
 /// Whether [`Host::sweep`] should run [`sweep`] before a submission starts.
 #[inline]
 fn should_sweep_before_submit(behind: bool, now: u64, last_swept: u64) -> bool {
@@ -7370,6 +7467,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    crate::hitch::note_fence_wait(crate::hitch::fence_wait_for_relay_why(why), us);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -7456,7 +7554,9 @@ fn relay_worker() {
                 if waited.is_err() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let wait_us = waiting.elapsed().as_micros() as u64;
+                RELAY_STATS[2].fetch_add(wait_us, Ordering::Relaxed);
+                crate::hitch::note_fence_wait(crate::hitch::FenceWait::RelayWorker, wait_us);
             }
         }
     }
@@ -7499,6 +7599,9 @@ fn relay_hand_back(back: &[Declared]) {
             written += shadow.relay_merge(at, n, &mut now, &mut title);
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        if written > 0 {
+            crate::hitch::note_gpu_copy(crate::hitch::CopyKind::CopyBack, written as u64, 0);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::compared(*from, to - from, written);
         let _ = (from, to);
@@ -8588,6 +8691,7 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        let copy_started = std::time::Instant::now();
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
             let c = &copies[i];
@@ -8646,6 +8750,7 @@ impl Host {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list));
+                let sent_bytes: u64 = (0..COPY_CLASSES).map(|c| local[2 * c + 1]).sum();
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -8653,11 +8758,17 @@ impl Host {
                 }
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
                 COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+                crate::hitch::note_gpu_copy(
+                    crate::hitch::CopyKind::CopyQueue,
+                    sent_bytes,
+                    copy_started.elapsed().as_micros() as u64,
+                );
                 return;
             }
             // Reuse the already-open base list for the first fallback run.
             first_list = Some((lease, list));
         }
+        let mut total_sent_bytes = 0u64;
         for r_idx in 0..count {
             let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
                 fail(format_args!("no list for the copy queue"));
@@ -8677,6 +8788,7 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
+            total_sent_bytes += (0..COPY_CLASSES).map(|c| local[2 * c + 1]).sum::<u64>();
             for (idx, val) in local.into_iter().enumerate() {
                 if val != 0 {
                     COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -8685,6 +8797,11 @@ impl Host {
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
+        crate::hitch::note_gpu_copy(
+            crate::hitch::CopyKind::CopyQueue,
+            total_sent_bytes,
+            copy_started.elapsed().as_micros() as u64,
+        );
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
@@ -8824,6 +8941,7 @@ impl Host {
             crate::texevents::linger(handle, hosted, number);
         }
         if !drained.uploads.is_empty() {
+            let drain_started = std::time::Instant::now();
             // (Its textures are the title's streamed ones, named by views
             // in heaps: not tracked per flight.)
             self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
@@ -8892,11 +9010,17 @@ impl Host {
             if let Err(e) = sent {
                 fail(format_args!("the texture events' uploads could not be sent ({e})"));
             }
+            let uploaded_bytes: u64 = textures.iter().filter_map(|(h, _)| h.bytes()).sum();
             for (h, _) in &textures {
                 h.set_sent(number);
             }
             keep_small(number, (lease, list), Vec::new());
             self.card_sent(crate::queues::GRAPHICS);
+            crate::hitch::note_gpu_copy(
+                crate::hitch::CopyKind::Textures,
+                uploaded_bytes,
+                drain_started.elapsed().as_micros() as u64,
+            );
         }
         // Until this submission has finished (it is counted started).
         for upload in drained.uploads {
@@ -8932,6 +9056,7 @@ impl Host {
         if ops.is_empty() {
             return;
         }
+        let mips_started = std::time::Instant::now();
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
@@ -9039,9 +9164,15 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
+        let mips_bytes: u64 = seen.iter().filter_map(|s| s.hosted.bytes()).sum();
         for s in &seen {
             s.hosted.drained();
         }
+        crate::hitch::note_gpu_copy(
+            crate::hitch::CopyKind::Textures,
+            mips_bytes,
+            mips_started.elapsed().as_micros() as u64,
+        );
         for (handle, hosted) in &shows {
             hosted.set_sent(number);
             // One exchanged with no drain's copies behind it waited behind
@@ -9081,6 +9212,16 @@ impl Host {
         if uploads.is_empty() {
             return;
         }
+        let obj_started = std::time::Instant::now();
+        let obj_bytes: u64 = uploads
+            .iter()
+            .flat_map(|u| u.copies.iter())
+            .map(|&(_, f)| {
+                u64::from(f.Footprint.RowPitch)
+                    .saturating_mul(u64::from(f.Footprint.Height))
+                    .saturating_mul(u64::from(f.Footprint.Depth.max(1)))
+            })
+            .sum();
         self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
         // Each texture is taken once to the copy layout and once out of it.
         let mut seen = std::collections::BTreeSet::new();
@@ -9134,6 +9275,11 @@ impl Host {
         }
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
+        crate::hitch::note_gpu_copy(
+            crate::hitch::CopyKind::Textures,
+            obj_bytes,
+            obj_started.elapsed().as_micros() as u64,
+        );
         // Until this submission has finished (it is counted started).
         for u in uploads {
             retire(u.buffer);
@@ -9420,6 +9566,8 @@ impl Host {
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         if !dirty.is_empty() {
+            let sync_started = std::time::Instant::now();
+            let mut dirty_bytes = 0u64;
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -9434,10 +9582,11 @@ impl Host {
                         list.Reset(allocator, None)
                     })?;
                     crate::cardzones::layer(list, true, "layer: card copies brought up to date");
-                    let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
+                    let mut copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
                         for &(a, b) in ranges {
                             list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
+                            dirty_bytes += (b - a) as u64;
                         }
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                     };
@@ -9499,6 +9648,11 @@ impl Host {
                     Ok(())
                 })()
             };
+            crate::hitch::note_gpu_copy(
+                crate::hitch::CopyKind::CardSync,
+                dirty_bytes,
+                sync_started.elapsed().as_micros() as u64,
+            );
             if let Err(e) = recorded {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
@@ -9516,6 +9670,8 @@ impl Host {
                 fail(format_args!("no host list for copies between host copies on the card"));
             };
             let (allocator, list) = &sync;
+            let copies_started = std::time::Instant::now();
+            let copies_bytes: u64 = copies.iter().map(|c| c.len).sum();
             // SAFETY: as for the send-up's list; the ranges lie in the
             // buffers (checked when they were planned).
             let recorded = unsafe {
@@ -9537,6 +9693,11 @@ impl Host {
                     Ok(())
                 })()
             };
+            crate::hitch::note_gpu_copy(
+                crate::hitch::CopyKind::CardSync,
+                copies_bytes,
+                copies_started.elapsed().as_micros() as u64,
+            );
             if let Err(e) = recorded {
                 fail(format_args!("copies between host copies on the card could not be sent ({e})"));
             }
@@ -9787,7 +9948,12 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
+                let wait_started = std::time::Instant::now();
                 wait_card(event, "a mip level read back");
+                crate::hitch::note_fence_wait(
+                    crate::hitch::FenceWait::ReadNow,
+                    wait_started.elapsed().as_micros() as u64,
+                );
                 Ok(())
             })()
         };
@@ -9965,6 +10131,8 @@ impl Host {
         }
         let us = waiting.elapsed().as_micros() as u64;
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
+        crate::hitch::note_fence_wait(crate::hitch::FenceWait::RelayFetch, us);
+        crate::hitch::note_gpu_copy(crate::hitch::CopyKind::CopyBack, total, us);
         {
             use crate::shadow::CARD_STATS;
             CARD_STATS[3].fetch_add(pieces.len() as u64, Ordering::Relaxed);
@@ -10208,7 +10376,9 @@ impl Host {
                 for flight in &flights {
                     release(flight);
                 }
-                COPY_BACK[0].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let copy_back_us = landing.elapsed().as_micros() as u64;
+                COPY_BACK[0].fetch_add(copy_back_us, Ordering::Relaxed);
+                crate::hitch::note_gpu_copy(crate::hitch::CopyKind::CopyBack, 0, copy_back_us);
                 RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
                 RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
             }
@@ -10406,6 +10576,9 @@ impl Host {
         }
         for (r, written) in plan.ranges.iter().zip(written) {
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+            if written > 0 {
+                crate::hitch::note_gpu_copy(crate::hitch::CopyKind::CopyBack, written as u64, 0);
+            }
             let (from, to) = r.declared;
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(from, to - from, written);
@@ -10970,6 +11143,7 @@ impl Host {
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
+        crate::hitch::execute_phase(crate::hitch::ExecutePhase::MostWait);
         if most {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
@@ -11077,11 +11251,19 @@ impl Host {
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let now = now_ms();
-        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed))
-            && let Some(_guard) = try_enter_sweep(&SWEEPING)
-        {
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
+        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed)) {
+            if async_sweep_on() {
+                if !SWEEPING.load(Ordering::Relaxed) && wake_async_sweep(&SWEPT, &SWEEPING) {
+                    return;
+                }
+                if SWEEPING.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+            if let Some(_guard) = try_enter_sweep(&SWEEPING) {
+                sweep();
+                SWEPT.store(now_ms(), Ordering::Relaxed);
+            }
         }
     }
 
@@ -11122,8 +11304,10 @@ impl Host {
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
         crate::submitzones::to(crate::submitzones::Place::Sweep);
+        crate::hitch::execute_phase(crate::hitch::ExecutePhase::Sweep);
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);
+        crate::hitch::execute_phase(crate::hitch::ExecutePhase::SubmitLock);
         let active = enter_submit_guard();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
@@ -11137,6 +11321,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
+        crate::hitch::execute_phase(crate::hitch::ExecutePhase::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
         // Flights in the air ([`late`]): a submission that is waited for
@@ -11148,6 +11333,7 @@ impl Host {
             PLANNED.with(|p| p.borrow_mut().clear());
         }
         crate::submitzones::to(crate::submitzones::Place::Blocked);
+        crate::hitch::execute_phase(crate::hitch::ExecutePhase::BlockedWait);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
@@ -11164,6 +11350,7 @@ impl Host {
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
+        crate::hitch::execute_phase(crate::hitch::ExecutePhase::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
@@ -11222,6 +11409,7 @@ impl Host {
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
+        crate::hitch::execute_phase(crate::hitch::ExecutePhase::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
         // (`crate::watch::ask_once`): per copy, the span of its refreshed
@@ -11310,6 +11498,7 @@ impl Host {
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
+            crate::hitch::execute_phase(crate::hitch::ExecutePhase::Steps);
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
@@ -11337,6 +11526,7 @@ impl Host {
             }
             let had_deferred = list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
+            crate::hitch::execute_phase(crate::hitch::ExecutePhase::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
             if repeat.again
@@ -11395,11 +11585,13 @@ impl Host {
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
+        crate::hitch::execute_phase(crate::hitch::ExecutePhase::Flush);
         batch.flush();
         batch.refreshes.reuse();
         batch.index.reuse();
         BATCH_POOL.with(|b| *b.borrow_mut() = batch);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
+        crate::hitch::execute_phase(crate::hitch::ExecutePhase::Snapshots);
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
         // The snapshots of the ranges shaders may write, left for now
@@ -11426,11 +11618,13 @@ impl Host {
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
         if !crate::perf_flags::opt_copy_batch() {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+            crate::hitch::execute_phase(crate::hitch::ExecutePhase::PiecesSend);
             self.pieces_send(this_submission);
         }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        crate::hitch::execute_phase(crate::hitch::ExecutePhase::TextureSend);
         self.texture_send(this_submission);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
@@ -11468,6 +11662,7 @@ impl Host {
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
+        crate::hitch::execute_phase(crate::hitch::ExecutePhase::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
             self.small_and_heap_send(this_submission);
         } else {
@@ -11488,8 +11683,10 @@ impl Host {
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
+        crate::hitch::execute_phase(crate::hitch::ExecutePhase::SparseSend);
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
+        crate::hitch::execute_phase(crate::hitch::ExecutePhase::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
@@ -11540,6 +11737,7 @@ impl Host {
         };
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
+            crate::hitch::execute_phase(crate::hitch::ExecutePhase::HostExecute);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -11559,6 +11757,7 @@ impl Host {
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
+            crate::hitch::execute_phase(crate::hitch::ExecutePhase::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
@@ -11628,6 +11827,7 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         crate::submitzones::to(crate::submitzones::Place::Sync);
+        crate::hitch::execute_phase(crate::hitch::ExecutePhase::SyncWait);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
         // Behind every copy the copy queue was sent so far, as above.
@@ -11674,6 +11874,10 @@ impl Host {
                             WaitForSingleObject(self.event, INFINITE);
                         }
                         stood(started);
+                        crate::hitch::note_fence_wait(
+                            crate::hitch::FenceWait::RelaySync,
+                            started.elapsed().as_micros() as u64,
+                        );
                         working(true);
                     }
                     // Not sent, or sent and not waited for: what follows
@@ -14032,8 +14236,10 @@ impl HostList {
                     continue;
                 }
             };
-            PREPARING[0].fetch_add(since(), Ordering::Relaxed);
+            let step_us = since();
+            PREPARING[0].fetch_add(step_us, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            crate::hitch::note_gpu_copy(crate::hitch::CopyKind::CpuRefresh, copied as u64, step_us);
         }
         had_deferred
     }
@@ -14159,11 +14365,11 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
         }
-        Self::update(gathered);
+        Self::update(gathered, true);
     }
 
     /// Brings what was gathered for a copy up to date, timed.
-    fn update(gathered: Gathered) {
+    fn update(gathered: Gathered, count_hitch_time: bool) {
         let Gathered { shadow, from, to, .. } = &gathered;
         // (Plain refreshes there were: `from` is their lowest address.)
         if from <= to {
@@ -14185,6 +14391,11 @@ impl Batch {
             crate::copystat::range(*from, to - from, us, 0);
             PREPARING[0].fetch_add(us, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            crate::hitch::note_gpu_copy(
+                crate::hitch::CopyKind::CpuRefresh,
+                copied as u64,
+                if count_hitch_time { us } else { 0 },
+            );
         }
         if !gathered.exact.is_empty() {
             let started = std::time::Instant::now();
@@ -14202,6 +14413,11 @@ impl Batch {
             }
             PREPARING[0].fetch_add(us, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            crate::hitch::note_gpu_copy(
+                crate::hitch::CopyKind::CpuRefresh,
+                copied as u64,
+                if count_hitch_time { us } else { 0 },
+            );
         }
     }
 
@@ -14251,7 +14467,7 @@ impl Batch {
                     let times = times.clone();
                     Box::new(move || {
                         let at = std::time::Instant::now();
-                        Self::update(gathered);
+                        Self::update(gathered, false);
                         let us = at.elapsed().as_micros() as u64;
                         times[0].fetch_add(us, Ordering::Relaxed);
                         times[1].fetch_max(us, Ordering::Relaxed);
@@ -14263,6 +14479,7 @@ impl Batch {
                 .collect();
             crate::shadow::wide_run(jobs);
             let wall = started.elapsed().as_micros() as u64;
+            crate::hitch::note_gpu_copy(crate::hitch::CopyKind::CpuRefresh, 0, wall);
             for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
                 .into_iter()
                 .enumerate()
@@ -14273,7 +14490,7 @@ impl Batch {
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
             for gathered in self.refreshes.drain(..) {
-                Self::update(gathered);
+                Self::update(gathered, true);
             }
         }
         if ahead {
@@ -15213,7 +15430,9 @@ impl Meter {
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let interval_us = (now - before).as_micros();
+            self.intervals.push(interval_us.min(u128::from(u32::MAX)) as u32);
+            crate::hitch::on_present(interval_us.min(u128::from(u64::MAX)) as u64);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");

@@ -165,7 +165,11 @@ static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, ()> {
     let waiting = std::time::Instant::now();
     let one = lock(&RELEASING);
-    RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let waited_us = waiting.elapsed().as_micros() as u64;
+    RELEASE_WAITED[by as usize].fetch_add(waited_us, Ordering::Relaxed);
+    if waited_us >= 100 {
+        crate::hitch::note_fence_wait(crate::hitch::FenceWait::QueueReleasing, waited_us);
+    }
     one
 }
 
@@ -362,6 +366,7 @@ fn submit_cut(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
+    crate::hitch::execute_phase(crate::hitch::ExecutePhase::ReleaseHeld);
     release_held(false, Releaser::Queue);
 }
 
@@ -764,6 +769,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
+    let _hitch_exec = crate::hitch::enter_execute();
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
@@ -809,6 +815,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
+        crate::hitch::execute_phase(crate::hitch::ExecutePhase::ReleaseHeld);
         release_held(false, Releaser::Queue);
         return;
     }

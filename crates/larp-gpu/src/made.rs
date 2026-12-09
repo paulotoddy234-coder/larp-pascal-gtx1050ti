@@ -24,6 +24,16 @@ static MADE: Mutex<Option<HashMap<Site, (u64, u64)>>> = Mutex::new(None);
 /// the function this is called in (which is `#[track_caller]`).
 #[track_caller]
 pub(crate) fn at(what: &'static str, bytes: u64) {
+    // `heaps::take` and `texheap::texture` report their own allocations with
+    // exact driver timing; record all other committed/heap creations here so
+    // the hitch detector sees every new allocation without double-counting.
+    if what != "heap of placed buffers" && what != "texture placed in a heap" {
+        if what.contains("heap") {
+            crate::hitch::note_heap_alloc(bytes, 0);
+        } else {
+            crate::hitch::note_resource_alloc(bytes, 0);
+        }
+    }
     let site = (what, Location::caller());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let entry = made.get_or_insert_with(HashMap::new).entry(site).or_default();

@@ -586,7 +586,9 @@ impl State {
         let (at, len) = (self.address(page), pages as usize * PAGE);
         // SAFETY: inside the arena's reservation, which is ours.
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+        let elapsed = started.elapsed();
+        add(SYSTEM_NS, elapsed.as_nanos() as u64);
+        crate::hitch::note_pager_vm(elapsed.as_micros() as u64);
         if done.is_null() {
             tracing::error!(
                 at = format_args!("{at:#x}"),
@@ -617,7 +619,9 @@ impl State {
         // SAFETY: pages of the arena's reservation that nothing is handed
         // out in and no storage read writes (`give`, `settle`).
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+        let elapsed = started.elapsed();
+        add(SYSTEM_NS, elapsed.as_nanos() as u64);
+        crate::hitch::note_pager_vm(elapsed.as_micros() as u64);
         if !done {
             tracing::error!(
                 at = format_args!("{at:#x}"),
@@ -877,6 +881,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             }
         }
         add(REFUSED_MAPS, 1);
+        crate::hitch::note_pager_map_undone();
         return false;
     }
     for i in 0..count {
@@ -1066,7 +1071,9 @@ fn add(i: usize, n: u64) {
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
-    add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
+    let is_budget = i == REFUSED_BUDGET;
+    add(if is_budget { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
+    crate::hitch::note_pager_refusal(is_budget, bytes);
 }
 
 /// The shortest time between two INFO lines of refused hand-outs.

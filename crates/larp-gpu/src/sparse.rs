@@ -469,15 +469,41 @@ struct Op {
     heap: Option<(ID3D12Heap, u32)>,
 }
 
+/// Parses `LARP_SPARSE_UNMAP_BUDGET`: maximum idle sparse chunks unmapped per
+/// `ExecuteCommandLists` submission (`0` or unset = unlimited, default).
+/// Bounding idle unmaps per submit spreads `UpdateTileMappings` + cross-queue
+/// wait bursts across submissions while still mapping required chunks and
+/// unmapping dead buffers immediately.
+pub(crate) fn parse_unmap_budget(raw: Option<&str>) -> Option<usize> {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+}
+
+fn unmap_budget() -> Option<usize> {
+    static BUDGET: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let budget = parse_unmap_budget(std::env::var("LARP_SPARSE_UNMAP_BUDGET").ok().as_deref());
+        if let Some(n) = budget {
+            tracing::info!(
+                max_idle_unmaps_per_submit = n,
+                "sparse buffers: capping idle chunk unmaps per submit via LARP_SPARSE_UNMAP_BUDGET"
+            );
+        }
+        budget
+    })
+}
+
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
-/// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
-/// back once this submission has finished (and an ended buffer with it).
+/// [`IDLE_US`] (up to `LARP_SPARSE_UNMAP_BUDGET` when set), and every mapped chunk of a buffer
+/// that ended, mapped to NULL, its piece going back once this submission has finished (and an
+/// ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     if !PENDING.load(Ordering::Acquire) {
         return;
     }
     let now = crate::host::now_us();
+    let idle_unmap_limit = unmap_budget();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -504,8 +530,12 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let mut idle_unmapped = 0usize;
         while let Some(&(at, id, c)) = idle.front() {
             if at + IDLE_US > now {
+                break;
+            }
+            if idle_unmap_limit.is_some_and(|limit| idle_unmapped >= limit) {
                 break;
             }
             idle.pop_front();
@@ -521,6 +551,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+            idle_unmapped += 1;
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
@@ -555,6 +586,10 @@ pub(crate) fn send(host: &crate::host::Host) {
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
+    let started = std::time::Instant::now();
+    let mut calls = 0u64;
+    let mut mapped_tiles = 0u64;
+    let mut unmapped_tiles = 0u64;
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
     ops.sort_by_key(key);
     for group in ops.chunk_by(|a, b| key(a) == key(b)) {
@@ -569,6 +604,13 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
         let offsets: Vec<u32> = group.iter().map(|o| o.heap.as_ref().map_or(0, |h| h.1)).collect();
         let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
         let n = group.len() as u32;
+        let group_tiles: u64 = group.iter().map(|o| u64::from(o.tiles)).sum();
+        if group[0].heap.is_some() {
+            mapped_tiles += group_tiles;
+        } else {
+            unmapped_tiles += group_tiles;
+        }
+        calls += 1;
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {
@@ -585,6 +627,9 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
         }
+    }
+    if calls > 0 {
+        crate::hitch::note_tile_mapping(calls, mapped_tiles, unmapped_tiles, started.elapsed().as_micros() as u64);
     }
 }
 
@@ -651,5 +696,16 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+
+    #[test]
+    fn sparse_unmap_budget_defaults_unlimited_and_parses_positive_values() {
+        use super::parse_unmap_budget;
+        assert_eq!(parse_unmap_budget(None), None);
+        assert_eq!(parse_unmap_budget(Some("")), None);
+        assert_eq!(parse_unmap_budget(Some("0")), None);
+        assert_eq!(parse_unmap_budget(Some("abc")), None);
+        assert_eq!(parse_unmap_budget(Some(" 4 ")), Some(4));
+        assert_eq!(parse_unmap_budget(Some("16")), Some(16));
     }
 }

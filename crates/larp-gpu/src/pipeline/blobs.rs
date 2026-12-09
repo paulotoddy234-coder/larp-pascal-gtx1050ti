@@ -710,6 +710,7 @@ fn pipeline_in<T>(
             match made {
                 Ok(pso) => {
                     let driver = created.elapsed();
+                    crate::hitch::note_pipeline_create(true, driver.as_micros() as u64);
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
@@ -757,6 +758,7 @@ fn pipeline_in<T>(
         create(None)?
     };
     let driver = created.elapsed();
+    crate::hitch::note_pipeline_create(false, driver.as_micros() as u64);
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);
