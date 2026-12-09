@@ -1266,7 +1266,7 @@ pub fn generate_settings_ini_from_preset(
     lines.push("console = series-s".to_string());
     lines.push("upscaler = fsr".to_string());
     lines.push(format!("upscaler_mode = {}", preset.upscaler_mode.ini_value()));
-    lines.push("upscaler_sharpening = 0.5".to_string());
+    lines.push("upscaler_sharpening = 0".to_string());
 
     if fsr_available && preset.frame_gen != FrameGenMode::Off {
         lines.push(format!("frame_generation = {}", preset.frame_gen.ini_value()));
@@ -1341,6 +1341,8 @@ pub fn build_launch_env(
         env.insert("LARP_AMBIENT_SCALE".to_string(), "2".to_string());
         env.insert("LARP_AMBIENT_AO_SAMPLES".to_string(), "4".to_string());
         env.insert("LARP_AMBIENT_EVERY".to_string(), "4".to_string());
+        // The specular stand-in left white dots on skin and cloth at Ultra Performance (pont1, 2026-12-10).
+        env.insert("LARP_AMBIENT_SPECULAR".to_string(), "0".to_string());
     } else {
         env.insert("LARP_AMBIENT".to_string(), "constant:0.6".to_string());
     }
