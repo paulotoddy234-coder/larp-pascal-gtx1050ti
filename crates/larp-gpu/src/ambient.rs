@@ -54,6 +54,16 @@
 //! opt-in outdoor sky-light floor for the estimate, combining visible sky
 //! cells and `CS_RayMiss` sky radiance, weighted by outdoor visibility,
 //! upward hemisphere orientation, and depth AO (`open`).
+//! `LARP_AMBIENT_SCALE=<1|2|4>` (unset or `1`: full resolution): opt-in
+//! coarse-resolution mode for low-end GPUs. Runs `raise` at `1/scale` width
+//! and height followed by a depth-bilateral full-resolution upsample, and
+//! shrinks the `gather` point grid (`80x45` at 2, `64x36` at 4).
+//! `LARP_AMBIENT_AO_SAMPLES=<n>` (unset: `12`, `0`/`off` disables AO):
+//! opt-in override for the depth-AO sample count in `raise`.
+//! `LARP_AMBIENT_EVERY=<n>` (unset or `1`: every frame, capped at `16`):
+//! opt-in cadence for updating the slow-changing indirect estimate (`keep`,
+//! `mean`, `place`, `sky_eval`, `sky_miss`, `gather`) once every `n` frames
+//! while `raise` still runs every frame against current depth.
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `LARP_AMBIENT_AIR`
@@ -69,7 +79,7 @@
 //! direction ([`Role::Miss`]); the screen-space resolve that comes next
 //! still writes what it found over it.
 
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 
 use std::sync::{Mutex, OnceLock};
 
@@ -415,11 +425,25 @@ fn shade() -> [f32; 2] {
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS_COARSE "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
+#ifndef PX
 #define PX 160
+#endif
+#ifndef PY
 #define PY 90
+#endif
+#ifndef SCALE
+#define SCALE 1
+#endif
+#ifndef AO_SAMPLES
+#define AO_SAMPLES 12
+#endif
+#ifndef EVERY
+#define EVERY 1
+#endif
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -477,9 +501,13 @@ void keep(uint3 at : SV_DispatchThreadID) {
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
         c /= max(1.0, dot(c, LUMA) / 20.0);
-        // Not the stand-in's own light, reflected (`once`).
-        float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
-        sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
+        // Avoid reading the 921 KB `SHARES` table unless `once` is enabled.
+        if (once > 0.0) {
+            // Not the stand-in's own light, reflected (`once`).
+            float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
+            if (share.y > 0.0) c *= saturate(share.x);
+        }
+        sum += c;
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
@@ -551,7 +579,12 @@ void sky_miss(uint3 tid3 : SV_GroupThreadID, uint tid : SV_GroupIndex) {
     if (tid == 0 && sh_miss[0].a >= 4.0) {
         float3 now = sh_miss[0].rgb / sh_miss[0].a;
         float4 was = cells[SKY_MISS_SLOT];
-        cells[SKY_MISS_SLOT] = float4(was.a > 0.0 ? lerp(was.rgb, now, 0.25) : now, 1.0);
+#if EVERY > 1
+        float miss_rate = 1.0 - pow(1.0 - 0.25, float(EVERY));
+#else
+        float miss_rate = 0.25;
+#endif
+        cells[SKY_MISS_SLOT] = float4(was.a > 0.0 ? lerp(was.rgb, now, miss_rate) : now, 1.0);
     }
 }
 #endif
@@ -639,8 +672,14 @@ void sky_eval(uint tid : SV_GroupIndex) {
         float4 was_meta = cells[SKY_META_SLOT];
         float decay_rate = upper_far_frac > 0.10 ? 0.004 : 0.015;
         float out_rate = sky_now > was_sky.a ? 0.20 : decay_rate;
+        float rms_rate = 0.06;
+#if EVERY > 1
+        // Match the single-frame temporal time constant when updating every N frames.
+        out_rate = 1.0 - pow(1.0 - out_rate, float(EVERY));
+        rms_rate = 1.0 - pow(1.0 - rms_rate, float(EVERY));
+#endif
         float outdoor = (was_meta.w > 0.0) ? lerp(was_sky.a, sky_now, out_rate) : sky_now;
-        float bright_rms = (was_meta.w > 0.0) ? lerp(was_meta.x, bright_rms_now, 0.06) : bright_rms_now;
+        float bright_rms = (was_meta.w > 0.0) ? lerp(was_meta.x, bright_rms_now, rms_rate) : bright_rms_now;
 
         // Visible sky cells only count when at least half of sky-depth cells
         // carry non-zero radiance (guards against silhouette bleed if the
@@ -675,6 +714,9 @@ void sky_eval(uint tid : SV_GroupIndex) {
             // Snap immediately when first stepping outdoors so stale daytime
             // sky colour cannot flash when leaving an interior at night.
             float sky_rate = (sky_valid < 0.5 || was_sky.a < 0.05) ? 1.0 : 0.08;
+#if EVERY > 1
+            if (sky_rate < 1.0) sky_rate = 1.0 - pow(1.0 - sky_rate, float(EVERY));
+#endif
             sky_rgb = lerp(sky_rgb, comp_sky, sky_rate);
             sky_valid = 1.0;
         }
@@ -711,12 +753,13 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
                 float dd = dot(d, d);
                 float w = c.w * rcp(dd + r2);
                 float3 dir = d * rsqrt(dd + 0.25 * r2);
+                float3 wdir = w * dir;
                 whole += w;
-                toward += w * dir;
+                toward += wdir;
                 light += w * L;
-                red += w * L.r * dir;
-                green += w * L.g * dir;
-                blue += w * L.b * dir;
+                red += L.r * wdir;
+                green += L.g * wdir;
+                blue += L.b * wdir;
             }
         }
         GroupMemoryBarrierWithGroupSync();
@@ -861,7 +904,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#ifdef RAISE
+#if defined(RAISE) || defined(RAISE_COARSE) || defined(RAISE_UPSAMPLE)
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
@@ -875,26 +918,34 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
-[RootSignature(RS)]
-[numthreads(8, 8, 1)]
-void raise(uint3 at : SV_DispatchThreadID) {
-    float2 size = float2(width, height);
-    if (at.x >= width || at.y >= height) return;
-    int2 p = int2(at.xy);
+#endif
+
+#if defined(RAISE) || defined(RAISE_COARSE)
+float3 eval_ambient(int2 p, float2 size, float noise, out float3 c_out, out bool ready) {
     float3 c = seen(p, size);
-    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
-    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
-    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
-    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
-    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
-    if (dot(n, c) > 0.0) n = -n;
+    c_out = c;
+    ready = true;
+    float3 n = float3(0.0, 0.0, -1.0);
+#if AO_SAMPLES > 0
+    bool need_normal = true;
+#else
+    bool need_normal = (constant <= 0.0);
+#endif
+    if (need_normal) {
+        float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
+        float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+        float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+        float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+        n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+        if (dot(n, c) > 0.0) n = -n;
+    }
     // How open it is (as in beloooo's cd9f78ce).
     float open = 1.0;
+#if AO_SAMPLES > 0
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
-    float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
-        const int N = 12;
+        const int N = AO_SAMPLES;
         for (int i = 0; i < N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
             float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
@@ -905,14 +956,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
         }
         open = max(saturate(1.0 - strength * 2.0 * sum / N), 0.55);
     }
-    float3 found;
+#endif
     if (constant > 0.0) {
-        found = float3(1.0, 0.98, 0.94) * constant * open;
-        light[p] = pack(found);
-        return;
+        return float3(1.0, 0.98, 0.94) * constant * open;
     }
     // Preserve the title's light until a keep and gather have executed.
-    if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;
+    if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) {
+        ready = false;
+        return 0.0;
+    }
     // Between the four points around, those at its own depth first; which
     // four is dithered a little.
     float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
@@ -932,7 +984,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         sum += w;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
-    found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
+    float3 found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
     // Indoor dark-scene safety floor: when no direct light/sun is visible on screen
@@ -982,7 +1034,16 @@ void raise(uint3 at : SV_DispatchThreadID) {
         floor_light = max(floor_light, sky_floor);
     }
 #endif
-    found = (isnan(found) || isinf(found)) ? floor_light : max(found, floor_light);
+    return (isnan(found) || isinf(found)) ? floor_light : max(found, floor_light);
+}
+#endif
+
+#if defined(RAISE) || defined(RAISE_UPSAMPLE)
+void apply_ambient(int2 p, float2 size, float3 found) {
+    if (constant > 0.0) {
+        light[p] = pack(found);
+        return;
+    }
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
     // Magenta/violet garbage the probes' memory held (green far under red and
@@ -1025,6 +1086,83 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
 }
 #endif
+
+#ifdef RAISE
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void raise(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    float2 size = float2(width, height);
+    int2 p = int2(at.xy);
+    float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
+    float3 c;
+    bool ready;
+    float3 found = eval_ambient(p, size, noise, c, ready);
+    if (!ready) return;
+    apply_ambient(p, size, found);
+}
+#endif
+
+#ifdef RAISE_COARSE
+RWStructuredBuffer<float4> coarse : register(u3);
+// Coarse-resolution evaluation (`LARP_AMBIENT_SCALE=2|4`): runs normals, depth AO,
+// 4-point bilateral GI lookup, and outdoor sky floor at `1/SCALE` resolution and
+// stores `(found.rgb, linear_depth)` for `raise_upsample`.
+[RootSignature(RS_COARSE)]
+[numthreads(8, 8, 1)]
+void raise_coarse(uint3 at : SV_DispatchThreadID) {
+    uint sw = (width + SCALE - 1) / SCALE;
+    uint sh = (height + SCALE - 1) / SCALE;
+    if (at.x >= sw || at.y >= sh) return;
+    float2 size = float2(width, height);
+    int2 p = min(int2(at.xy * SCALE + (SCALE / 2)), int2(width - 1, height - 1));
+    // Hash coarse coordinates directly so interleaved gradient noise stays uniform
+    // without strided aliasing across adjacent coarse texels.
+    float noise = frac(52.9829189 * frac(dot(float2(at.xy), float2(0.06711056, 0.00583715))));
+    float3 c;
+    bool ready;
+    float3 found = eval_ambient(p, size, noise, c, ready);
+    coarse[at.y * sw + at.x] = float4(ready ? found : 0.0, c.z);
+}
+#endif
+
+#ifdef RAISE_UPSAMPLE
+RWStructuredBuffer<float4> coarse : register(u3);
+// Full-resolution depth-bilateral upsample (`LARP_AMBIENT_SCALE=2|4`): reads only
+// 1 full-res depth texel + 4 L1-cached coarse samples, preserving sharp depth
+// silhouettes without halos before blending into `light`.
+[RootSignature(RS_COARSE)]
+[numthreads(8, 8, 1)]
+void raise_upsample(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    if (constant <= 0.0 && (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0)) return;
+    uint sw = (width + SCALE - 1) / SCALE;
+    uint sh = (height + SCALE - 1) / SCALE;
+    float2 size = float2(width, height);
+    int2 p = int2(at.xy);
+    float d = depth.Load(int3(p, 0));
+    float cz = min(near / max(d, 1e-7), 1000.0);
+    // Align exact sample centres with `raise_coarse` (`q * SCALE + SCALE / 2`).
+    float2 g = (float2(p) - float(SCALE / 2)) / float(SCALE);
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    float3 acc = 0.0;
+    float wsum = 0.0;
+    [unroll]
+    for (int k = 0; k < 4; k++) {
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(int(sw) - 1, int(sh) - 1));
+        float4 s = coarse[q.y * sw + q.x];
+        float2 b = float2((k & 1) ? f.x : 1.0 - f.x, (k >> 1) ? f.y : 1.0 - f.y);
+        // Symmetric relative depth difference rejects halos in both directions.
+        float dz = abs(s.w - cz) / max(min(s.w, cz), 0.01);
+        float w = (b.x * b.y + 1e-3) / (0.02 + dz);
+        acc += w * s.rgb;
+        wsum += w;
+    }
+    float3 found = acc / max(wsum, 1e-6);
+    apply_ambient(p, size, found);
+}
+#endif
 "#;
 
 /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
@@ -1033,12 +1171,16 @@ const WORDS: usize = 14;
 const MOST: usize = 9;
 const LEAST: usize = 13;
 
-/// Bytes of the cells' buffer and of the points'.
+/// Bytes of the cells' buffer.
 const CELLS: u64 = 64 * 36;
 // Includes 4 trailing float4 slots for outdoor sky-light state (`SKY_*_SLOT`).
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 4) * 16;
-// Includes the readiness element at POINTS_READY in the shaders.
-const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
+
+/// Bytes of the points buffer for a `(px, py)` gather grid, including the
+/// trailing readiness element at `POINTS_READY`.
+fn point_bytes_for(px: u32, py: u32) -> u64 {
+    (u64::from(px) * u64::from(py) * 3 + 1) * 16
+}
 
 /// `LARP_AMBIENT_AIR_ROOM=1` (off by default; read once, when the passes are made): the air
 /// pass (`clear_air`, after the title's local-light inscattering volume) holds the air near the
@@ -1093,6 +1235,214 @@ fn air_room_asked() -> bool {
     }
 }
 
+/// Resolution divisor for `raise` and the `gather` point grid
+/// (`LARP_AMBIENT_SCALE=<1|2|4>`; default `1`: unchanged full resolution).
+/// Opt-in performance knob for low-end GPUs (A/B testing; planned to either
+/// inform an auto-tier preset or be removed after hardware verification).
+fn parse_scale(value: &str) -> u32 {
+    match value.trim() {
+        "2" => 2,
+        "4" => 4,
+        _ => 1,
+    }
+}
+
+fn scale() -> u32 {
+    static SCALE: OnceLock<u32> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        let s = match std::env::var("LARP_AMBIENT_SCALE") {
+            Ok(v) => {
+                let parsed = parse_scale(&v);
+                let t = v.trim();
+                if !t.is_empty() && !matches!(t, "1" | "2" | "4") {
+                    tracing::warn!(set = %v, "LARP_AMBIENT_SCALE must be 1, 2, or 4: using 1");
+                }
+                parsed
+            }
+            Err(_) => 1,
+        };
+        if s > 1 {
+            let (px, py) = point_grid(s);
+            tracing::info!(
+                scale = s,
+                points_x = px,
+                points_y = py,
+                "ambient stand-in running at reduced resolution with bilateral upsample (LARP_AMBIENT_SCALE)"
+            );
+        }
+        s
+    })
+}
+
+/// `gather` point grid dimensions for a given `LARP_AMBIENT_SCALE`: shrinking
+/// `PX x PY` alongside `raise` cuts the O(points * cells) `gather` work and
+/// keeps `points` inside small L2 caches (e.g. 1 MB on Pascal GP107).
+fn point_grid(scale: u32) -> (u32, u32) {
+    match scale {
+        2 => (80, 45),
+        4 => (64, 36),
+        _ => (160, 90),
+    }
+}
+
+/// Depth-AO sample count in `raise` (`LARP_AMBIENT_AO_SAMPLES=<n>`; default `12`,
+/// `0`/`off` disables the AO loop, capped at `16`).
+fn parse_ao_samples(value: &str) -> u32 {
+    let t = value.trim();
+    if t.eq_ignore_ascii_case("off") {
+        return 0;
+    }
+    match t.parse::<u32>() {
+        Ok(n) => n.min(16),
+        Err(_) => 12,
+    }
+}
+
+fn ao_samples() -> u32 {
+    static SAMPLES: OnceLock<u32> = OnceLock::new();
+    *SAMPLES.get_or_init(|| {
+        let n = match std::env::var("LARP_AMBIENT_AO_SAMPLES") {
+            Ok(v) => {
+                let t = v.trim();
+                let parsed = parse_ao_samples(t);
+                if !t.is_empty() && !t.eq_ignore_ascii_case("off") && t.parse::<u32>().is_err() {
+                    tracing::warn!(set = %v, "LARP_AMBIENT_AO_SAMPLES is not a non-negative integer: using 12");
+                }
+                parsed
+            }
+            Err(_) => 12,
+        };
+        if n != 12 {
+            tracing::info!(samples = n, "ambient depth AO sample count overridden (LARP_AMBIENT_AO_SAMPLES)");
+        }
+        n
+    })
+}
+
+/// Frame cadence for updating the slow-changing indirect estimate
+/// (`LARP_AMBIENT_EVERY=<n>`; default `1`: every frame, capped at `16`).
+fn parse_every(value: &str) -> u32 {
+    value
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| n >= 1)
+        .map_or(1, |n| n.min(16))
+}
+
+fn every() -> u32 {
+    static EVERY: OnceLock<u32> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let n = match std::env::var("LARP_AMBIENT_EVERY") {
+            Ok(v) => {
+                let t = v.trim();
+                let parsed = parse_every(t);
+                if !t.is_empty() && t.parse::<u32>().ok().is_none_or(|x| x == 0) {
+                    tracing::warn!(set = %v, "LARP_AMBIENT_EVERY must be a positive integer: using 1");
+                }
+                parsed
+            }
+            Err(_) => 1,
+        };
+        if n > 1 {
+            tracing::info!(every = n, "ambient estimate cadence throttled (LARP_AMBIENT_EVERY)");
+        }
+        n
+    })
+}
+
+/// Temporal smoothing rate for `mean` adjusted for `LARP_AMBIENT_EVERY` so the
+/// slow room mean adapts at the same wall-clock speed as `0.04` per frame.
+fn follow_rate(every: u32) -> f32 {
+    if every <= 1 {
+        0.04
+    } else {
+        1.0 - (1.0 - 0.04f32).powi(every as i32)
+    }
+}
+
+/// Per-role frame cadence tracker for `LARP_AMBIENT_EVERY > 1`.
+struct Cadence {
+    radiance_ran: AtomicBool,
+    resolved_after_radiance: AtomicBool,
+    last_radiance: AtomicU64,
+    last_resolve: AtomicU64,
+    last_miss_sky: AtomicU64,
+    last_miss_gather: AtomicU64,
+}
+
+impl Cadence {
+    const fn new() -> Self {
+        Self {
+            radiance_ran: AtomicBool::new(false),
+            resolved_after_radiance: AtomicBool::new(false),
+            last_radiance: AtomicU64::new(u64::MAX),
+            last_resolve: AtomicU64::new(u64::MAX),
+            last_miss_sky: AtomicU64::new(u64::MAX),
+            last_miss_gather: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn due(frame: u64, last: &AtomicU64, every: u32) -> bool {
+        if every <= 1 {
+            return true;
+        }
+        let prev = last.load(AtomicOrdering::Relaxed);
+        if prev == u64::MAX {
+            return last
+                .compare_exchange(prev, frame, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
+                .is_ok();
+        }
+        if frame <= prev {
+            return false;
+        }
+        let step = u64::from(every);
+        if (frame % step != 0) && (frame - prev < step) {
+            return false;
+        }
+        last.compare_exchange(prev, frame, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed)
+            .is_ok()
+    }
+
+    fn run_radiance(&self, frame: u64, every: u32) -> bool {
+        if every <= 1 {
+            return true;
+        }
+        if Self::due(frame, &self.last_radiance, every) {
+            self.radiance_ran.store(true, AtomicOrdering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn run_resolve(&self, frame: u64, every: u32) -> bool {
+        if every <= 1 {
+            return true;
+        }
+        // Never throttle before the first `keep`+`mean` has populated `cells[CELLS]`,
+        // and guarantee the first `Resolve` after that populates `points` immediately.
+        if !self.radiance_ran.load(AtomicOrdering::Acquire) {
+            return true;
+        }
+        if !self.resolved_after_radiance.swap(true, AtomicOrdering::AcqRel) {
+            self.last_resolve.store(frame, AtomicOrdering::Relaxed);
+            return true;
+        }
+        Self::due(frame, &self.last_resolve, every)
+    }
+
+    fn run_miss_sky(&self, frame: u64, every: u32) -> bool {
+        Self::due(frame, &self.last_miss_sky, every)
+    }
+
+    fn run_miss_gather(&self, frame: u64, every: u32) -> bool {
+        Self::due(frame, &self.last_miss_gather, every)
+    }
+}
+
+static CADENCE: Cadence = Cadence::new();
+
 struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
@@ -1100,6 +1450,11 @@ struct Pass {
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
+    /// Separate root signature (with `UAV(u3)`) and pipelines for
+    /// `LARP_AMBIENT_SCALE > 1` (`None` at default `scale == 1`).
+    coarse_root: Option<ID3D12RootSignature>,
+    raise_coarse: Option<ID3D12PipelineState>,
+    raise_upsample: Option<ID3D12PipelineState>,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
     /// `None`: it did not compile (the others stand all the same).
@@ -1109,24 +1464,58 @@ struct Pass {
     sky_miss: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
+    /// Lazily allocated scratch buffer for `raise_coarse` -> `raise_upsample`:
+    /// `(capacity_in_float4_elements, resource)`.
+    coarse_buf: Mutex<Option<(u64, ID3D12Resource)>>,
+    scale: u32,
+    px: u32,
+    py: u32,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+impl Pass {
+    /// Returns a UAV buffer holding at least `ceil(width / scale) * ceil(height / scale)`
+    /// `float4` entries, growing lazily if the render resolution increases (e.g. DRS).
+    fn coarse_buffer(&self, width: u32, height: u32) -> Option<ID3D12Resource> {
+        if self.scale <= 1 || width == 0 || height == 0 {
+            return None;
+        }
+        let sw = width.div_ceil(self.scale);
+        let sh = height.div_ceil(self.scale);
+        let needed = u64::from(sw).checked_mul(u64::from(sh))?;
+        let mut guard = self.coarse_buf.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cap, buf)) = guard.as_ref()
+            && *cap >= needed
+        {
+            return Some(buf.clone());
+        }
+        let bytes = needed.checked_mul(16)?;
+        let buf = host()?.uav_buffer_now(bytes)?;
+        *guard = Some((needed, buf.clone()));
+        Some(buf)
+    }
+}
+
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
+    let scale = scale();
+    let (px, py) = point_grid(scale);
+    let ao_samples = ao_samples();
+    let every = every();
     let sky = sky_level();
     let sky_on = u32::from(sky > 0.0);
+    let defines = format!(
+        "#define PX {px}\n#define PY {py}\n#define SCALE {scale}\n#define AO_SAMPLES {ao_samples}\n#define EVERY {every}\n#define HOLD {:?}\n#define FLOOR {:?}\n#define SKY {:?}\n#define SKY_ON {sky_on}\n",
+        hold(),
+        floor_level(),
+        sky
+    );
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(
-            &format!(
-                "#define {part}\n#define HOLD {:?}\n#define FLOOR {:?}\n#define SKY {:?}\n#define SKY_ON {sky_on}\n{SOURCE}",
-                hold(),
-                floor_level(),
-                sky
-            ),
+            &format!("#define {part}\n{defines}{SOURCE}"),
             entry,
             s!("cs_5_1"),
         )?;
@@ -1167,6 +1556,40 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
                 .ok()
         })
         .flatten();
+    let (coarse_root, raise_coarse, raise_upsample) = if scale > 1 {
+        let mut croot: Option<ID3D12RootSignature> = None;
+        let mut make_coarse = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
+            let code = crate::host::compile(
+                &format!("#define {part}\n{defines}{SOURCE}"),
+                entry,
+                s!("cs_5_1"),
+            )?;
+            // SAFETY: the root signature is embedded in the compiled shader; plain D3D12 creations.
+            unsafe {
+                if croot.is_none() {
+                    croot = Some(device.CreateRootSignature(0, &code)?);
+                }
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&croot),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                };
+                device.CreateComputePipelineState(&desc)
+            }
+        };
+        let rc = make_coarse("RAISE_COARSE", s!("raise_coarse"))
+            .inspect_err(|e| tracing::warn!(error = %e, "no coarse ambient raise pass; falling back to full-res"))
+            .ok();
+        let ru = make_coarse("RAISE_UPSAMPLE", s!("raise_upsample"))
+            .inspect_err(|e| tracing::warn!(error = %e, "no bilateral ambient upsample pass; falling back to full-res"))
+            .ok();
+        (croot, rc, ru)
+    } else {
+        (None, None, None)
+    };
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -1175,13 +1598,20 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         place,
         gather,
         raise,
+        coarse_root,
+        raise_coarse,
+        raise_upsample,
         air,
         reflect,
         bound,
         sky_eval,
         sky_miss,
         cells: made(CELL_BYTES)?,
-        points: made(POINT_BYTES)?,
+        points: made(point_bytes_for(px, py))?,
+        coarse_buf: Mutex::new(None),
+        scale,
+        px,
+        py,
     })
 }
 
@@ -1540,6 +1970,9 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     for (to, v) in words.iter_mut().zip([share, sky]) {
         *to = v.to_bits();
     }
+    let every = every();
+    let run_sky_miss = pass.sky_miss.is_some()
+        && (every <= 1 || CADENCE.run_miss_sky(crate::frame::current(), every));
     let l = &list.list;
     // SAFETY: an open list with the heap of the view set; the title's
     // program has just used the image through this view, so its texture is in the
@@ -1553,7 +1986,9 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        if let Some(sky_miss) = &pass.sky_miss {
+        if run_sky_miss
+            && let Some(sky_miss) = &pass.sky_miss
+        {
             l.SetPipelineState(sky_miss);
             l.Dispatch(1, 1, 1);
             uav_barrier(l);
@@ -1588,6 +2023,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
         return false;
     }
+    let every = every();
+    let frame = if every > 1 { crate::frame::current() } else { 0 };
+    if role == Role::Radiance && !CADENCE.run_radiance(frame, every) {
+        return false;
+    }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -1607,7 +2047,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let (least, most) = bounds();
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
-    words[8] = 0.04f32.to_bits();
+    words[8] = follow_rate(every).to_bits();
     words[MOST] = most.to_bits();
     words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
@@ -1639,23 +2079,52 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
             }
             Role::Resolve => {
-                if constant == 0.0 {
+                if constant == 0.0 && CADENCE.run_resolve(frame, every) {
                     run(&pass.place, 8, 9, 1);
                     if let Some(sky_eval) = &pass.sky_eval {
                         run(sky_eval, 1, 1, 1);
                     }
-                    run(&pass.gather, 10, 12, 1);
+                    run(&pass.gather, pass.px.div_ceil(16), pass.py.div_ceil(8), 1);
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                let scaled_ran = if pass.scale > 1
+                    && let (Some(coarse_root), Some(raise_coarse), Some(raise_upsample)) =
+                        (&pass.coarse_root, &pass.raise_coarse, &pass.raise_upsample)
+                    && let Some(coarse_buf) = pass.coarse_buffer(views.depth_size[0], views.depth_size[1])
+                {
+                    // Hold the scratch buffer on the command list so a later DRS grow
+                    // cannot release it while this submission is still in flight.
+                    list.keep(&coarse_buf);
+                    let sw = views.depth_size[0].div_ceil(pass.scale);
+                    let sh = views.depth_size[1].div_ceil(pass.scale);
+                    l.SetComputeRootSignature(coarse_root);
+                    l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
+                    l.SetComputeRootDescriptorTable(1, views.depth);
+                    l.SetComputeRootDescriptorTable(2, views.image);
+                    l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                    l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                    l.SetComputeRootUnorderedAccessView(5, coarse_buf.GetGPUVirtualAddress());
+                    run(raise_coarse, sw.div_ceil(8), sh.div_ceil(8), 1);
+                    run(raise_upsample, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    true
+                } else {
+                    false
+                };
+                if !scaled_ran {
+                    run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                }
             }
             Role::Miss => {
-                if let Some(sky_miss) = &pass.sky_miss {
+                if let Some(sky_miss) = &pass.sky_miss
+                    && (every <= 1 || CADENCE.run_miss_sky(frame, every))
+                {
                     run(sky_miss, 1, 1, 1);
                 }
-                // The points afresh, from this frame's depth: the diffuse
-                // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 10, 12, 1);
+                if every <= 1 || CADENCE.run_miss_gather(frame, every) {
+                    // The points afresh, from this frame's depth: the diffuse
+                    // stand-in makes them later in the frame.
+                    run(&pass.place, 8, 9, 1);
+                    run(&pass.gather, pass.px.div_ceil(16), pass.py.div_ceil(8), 1);
+                }
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
@@ -1676,10 +2145,19 @@ mod tests {
             ("KEEP", s!("mean")),
             ("PLACE", s!("place")),
             ("GATHER", s!("gather")),
+            ("GATHER\n#define PX 80\n#define PY 45", s!("gather")),
+            ("GATHER\n#define PX 64\n#define PY 36", s!("gather")),
             ("RAISE", s!("raise")),
-            ("RAISE\n#define SKY 1.0\n#define SKY_ON 1", s!("raise")),
+            ("RAISE\n#define AO_SAMPLES 0", s!("raise")),
+            ("RAISE\n#define AO_SAMPLES 4\n#define SKY 1.0\n#define SKY_ON 1", s!("raise")),
+            ("RAISE_COARSE\n#define SCALE 2\n#define PX 80\n#define PY 45\n#define AO_SAMPLES 4\n#define SKY 1.0\n#define SKY_ON 1", s!("raise_coarse")),
+            ("RAISE_COARSE\n#define SCALE 4\n#define PX 64\n#define PY 36\n#define AO_SAMPLES 0\n#define SKY 1.0\n#define SKY_ON 1", s!("raise_coarse")),
+            ("RAISE_UPSAMPLE\n#define SCALE 2\n#define PX 80\n#define PY 45", s!("raise_upsample")),
+            ("RAISE_UPSAMPLE\n#define SCALE 4\n#define PX 64\n#define PY 36", s!("raise_upsample")),
             ("SKY_EVAL\n#define SKY 1.0\n#define SKY_ON 1", s!("sky_eval")),
+            ("SKY_EVAL\n#define SKY 1.0\n#define SKY_ON 1\n#define EVERY 4", s!("sky_eval")),
             ("SKY_MISS\n#define SKY 1.0\n#define SKY_ON 1", s!("sky_miss")),
+            ("SKY_MISS\n#define SKY 1.0\n#define SKY_ON 1\n#define EVERY 4", s!("sky_miss")),
             ("AIR", s!("clear_air")),
             ("AIR\n#define AIR_ROOM", s!("clear_air")),
             ("REFLECT", s!("reflect_light")),
@@ -1874,6 +2352,122 @@ mod tests {
         // Extreme near-sun glare stays compressed below blowout (~2.0).
         let glare = dot_luma(eval_sky_floor(1.0, 0.30, Some([12.0, 12.0, 12.0]), Some([12.0, 12.0, 12.0]), 1.2, 1.8, 1.0, 1.0));
         assert!(glare < 1.55, "compressed sky glare {glare} must stay below blowout");
+    }
+
+    #[test]
+    fn cheap_mode_knob_parsers() {
+        // LARP_AMBIENT_SCALE: only 1, 2, 4 accepted; invalid defaults to 1.
+        for v in ["", "0", "1", "3", "8", "-2", "abc"] {
+            assert_eq!(parse_scale(v), 1, "{v}");
+        }
+        assert_eq!(parse_scale(" 2 "), 2);
+        assert_eq!(parse_scale("4"), 4);
+        assert_eq!(point_grid(1), (160, 90));
+        assert_eq!(point_grid(2), (80, 45));
+        assert_eq!(point_grid(4), (64, 36));
+        assert_eq!(point_bytes_for(160, 90), (160 * 90 * 3 + 1) * 16);
+        assert!(point_bytes_for(80, 45) < point_bytes_for(160, 90));
+
+        // LARP_AMBIENT_AO_SAMPLES: 0/off disables AO, capped at 16, invalid defaults to 12.
+        assert_eq!(parse_ao_samples("0"), 0);
+        assert_eq!(parse_ao_samples(" OFF "), 0);
+        assert_eq!(parse_ao_samples("4"), 4);
+        assert_eq!(parse_ao_samples("12"), 12);
+        assert_eq!(parse_ao_samples("99"), 16);
+        for v in ["", "-1", "abc", "1.5"] {
+            assert_eq!(parse_ao_samples(v), 12, "{v}");
+        }
+
+        // LARP_AMBIENT_EVERY: positive integer capped at 16, invalid/0 defaults to 1.
+        for v in ["", "0", "-3", "off", "abc"] {
+            assert_eq!(parse_every(v), 1, "{v}");
+        }
+        assert_eq!(parse_every("1"), 1);
+        assert_eq!(parse_every(" 4 "), 4);
+        assert_eq!(parse_every("100"), 16);
+
+        // Temporal smoothing adjustment matches single-frame exponential decay.
+        assert!((follow_rate(1) - 0.04).abs() < 1e-6);
+        let r4 = follow_rate(4);
+        assert!(((1.0 - r4) - 0.96f32.powi(4)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cadence_throttling_and_warmup_ordering() {
+        // Default every=1 always updates every call, including repeated same-frame calls.
+        let c1 = Cadence::new();
+        for f in [0, 0, 1, 1, 2] {
+            assert!(c1.run_radiance(f, 1));
+            assert!(c1.run_resolve(f, 1));
+            assert!(c1.run_miss_sky(f, 1));
+            assert!(c1.run_miss_gather(f, 1));
+        }
+
+        // Resolve arriving before first Radiance: never throttled until Radiance has run,
+        // then first Resolve after Radiance runs immediately on frame 2, then aligns to every=4.
+        let c4 = Cadence::new();
+        assert!(c4.run_resolve(1, 4), "pre-radiance resolve must not throttle");
+        assert!(c4.run_radiance(1, 4), "first radiance must run");
+        assert!(!c4.run_radiance(1, 4), "duplicate same-frame radiance skipped");
+        assert!(c4.run_resolve(2, 4), "first resolve after radiance must populate points immediately");
+        assert!(!c4.run_radiance(2, 4));
+        assert!(!c4.run_radiance(3, 4));
+        assert!(!c4.run_resolve(3, 4));
+        assert!(c4.run_radiance(4, 4), "aligned frame 4 updates");
+        assert!(c4.run_resolve(4, 4), "aligned frame 4 updates");
+        assert!(!c4.run_resolve(5, 4));
+        // Skipped frame 8 -> frame 9 still triggers because (9 - 4 >= 4).
+        assert!(c4.run_resolve(9, 4));
+        assert!(c4.run_resolve(12, 4), "re-aligns to multiple of 4");
+
+        // Multiple CS_RayMiss dispatches in the same frame only run sky_miss once.
+        assert!(c4.run_miss_sky(1, 4));
+        assert!(!c4.run_miss_sky(1, 4));
+        assert!(!c4.run_miss_sky(2, 4));
+        assert!(!c4.run_miss_sky(3, 4));
+        assert!(c4.run_miss_sky(4, 4));
+        assert!(!c4.run_miss_sky(4, 4));
+    }
+
+    #[test]
+    fn bilateral_upsample_alignment_and_edge_rejection() {
+        // Mirror `raise_upsample` math on a 1D slice across a sharp depth edge:
+        // coarse[0] at p=1 has foreground depth 5m (val=0.8), coarse[1] at p=3 has sky 1000m (val=0.0).
+        let upsample_1d = |p: i32, cz: f32, scale: i32, samples: &[(f32, f32)]| -> f32 {
+            let g = (p as f32 - (scale / 2) as f32) / scale as f32;
+            let g0 = g.floor() as i32;
+            let f = g - g0 as f32;
+            let mut acc = 0.0f32;
+            let mut wsum = 0.0f32;
+            for k in 0..2 {
+                let q = (g0 + k).clamp(0, samples.len() as i32 - 1) as usize;
+                let (val, sz) = samples[q];
+                let b = if k == 1 { f } else { 1.0 - f };
+                let dz = (sz - cz).abs() / sz.min(cz).max(0.01);
+                let w = (b + 1e-3) / (0.02 + dz);
+                acc += w * val;
+                wsum += w;
+            }
+            acc / wsum.max(1e-6)
+        };
+
+        // Flat surface at scale=2: exact value at coarse centres, exact 50/50 midpoint.
+        let flat = [(0.2, 10.0), (0.6, 10.0)];
+        assert!((upsample_1d(1, 10.0, 2, &flat) - 0.2).abs() < 1e-3);
+        assert!((upsample_1d(2, 10.0, 2, &flat) - 0.4).abs() < 1e-3);
+        assert!((upsample_1d(3, 10.0, 2, &flat) - 0.6).abs() < 1e-3);
+
+        // Sharp depth silhouette (5m foreground vs 1000m sky): midpoint p=2 rejects wrong depth in both directions.
+        let edge = [(0.8, 5.0), (0.0, 1000.0)];
+        let fg_mid = upsample_1d(2, 5.0, 2, &edge);
+        let bg_mid = upsample_1d(2, 1000.0, 2, &edge);
+        assert!(fg_mid > 0.79, "foreground pixel leaked sky: {fg_mid}");
+        assert!(bg_mid < 0.01, "sky pixel leaked foreground halo: {bg_mid}");
+
+        // Scale=4 alignment: coarse[0] at p=2, coarse[1] at p=6, midpoint at p=4.
+        assert!((upsample_1d(2, 10.0, 4, &flat) - 0.2).abs() < 1e-3);
+        assert!((upsample_1d(4, 10.0, 4, &flat) - 0.4).abs() < 1e-3);
+        assert!((upsample_1d(6, 10.0, 4, &flat) - 0.6).abs() < 1e-3);
     }
 
     #[test]
