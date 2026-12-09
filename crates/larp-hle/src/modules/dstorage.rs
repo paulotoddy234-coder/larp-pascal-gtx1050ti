@@ -36,6 +36,7 @@ use larp_gpu::mips::Destination;
 
 mod destinations;
 mod stats;
+mod readcache;
 mod store;
 
 use stats::{Phase, Served, Stamp};
@@ -637,6 +638,10 @@ impl Scheduler {
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
+    // The raw-read cache sits beside the store, in its own folder.
+    if let Some(parent) = dir.parent() {
+        readcache::open(parent.join("readcache"));
+    }
     store::open(dir);
 }
 
@@ -1431,7 +1436,13 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
     let mut done = 0;
-    let read = loop {
+    let cached = state.id.as_ref().filter(|_| readcache::on()).and_then(|id| {
+        let (key, size) = id.read_cache_key();
+        readcache::read(key, size, file, request.offset, out)
+    });
+    let read = if let Some(result) = cached {
+        result.map_err(|error| from_win32(&error))
+    } else { loop {
         if done == out.len() {
             break Ok(());
         }
@@ -1440,7 +1451,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
         }
-    };
+    } };
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }

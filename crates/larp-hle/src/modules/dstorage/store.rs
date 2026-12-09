@@ -528,6 +528,18 @@ impl FileId {
     }
 }
 
+impl FileId {
+    /// What the read cache ([`super::readcache`]) knows the file by: its
+    /// path, size and time folded into one word, and its size.
+    pub(crate) fn read_cache_key(&self) -> (u64, u64) {
+        let mut h = self.path_hash;
+        for w in [self.size, self.time] {
+            h = (h ^ w).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
+        }
+        (h, self.size)
+    }
+}
+
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
