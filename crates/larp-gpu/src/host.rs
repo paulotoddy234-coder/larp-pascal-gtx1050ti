@@ -77,6 +77,9 @@ pub(crate) struct Host {
     /// The same values once their signals are on the queues, for threads
     /// that do not hold the submission lock (the relay's fetch).
     signalled: [std::sync::atomic::AtomicU64; 2],
+    /// Last fence signalled on each queue for a submission that touched the
+    /// process-global `mesh_emu` ring buffers.
+    mesh_emu_fence: [std::sync::atomic::AtomicU64; 2],
     /// Per queue, the value of the other queue's fence it was told to wait
     /// for last ([`Host::order`]); held while a wait is put on a queue, so
     /// that what any thread sends after it is behind it.
@@ -3477,6 +3480,7 @@ fn create() -> windows::core::Result<Host> {
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+            mesh_emu_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             sends_made: std::sync::atomic::AtomicBool::new(false),
@@ -3836,6 +3840,8 @@ pub(crate) struct HostList {
     barrier_marks: Mutex<crate::barriers::Marks>,
     /// Whether any deferred emulated mesh draws are queued on this list.
     mesh_emu_holding: std::sync::atomic::AtomicBool,
+    /// Whether this list's recording touched the shared `mesh_emu` ring.
+    mesh_emu_used: std::sync::atomic::AtomicBool,
     /// Incremented each time `flush_mesh_emu` emits commands into `self.list`
     /// so `draw::State` knows its cached root signatures/PSOs/topology changed.
     mesh_emu_flush_gen: std::sync::atomic::AtomicU32,
@@ -8399,6 +8405,7 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::default(),
                 mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
+                mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
                 mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
             })
         }
@@ -11846,6 +11853,15 @@ impl Host {
             None
         };
         if late {
+            let mesh_emu_used = runs.iter().any(|r| r.mesh_emu_used.load(Ordering::Relaxed));
+            if mesh_emu_used {
+                let other = crate::queues::other(queue);
+                self.order(
+                    queue,
+                    self.mesh_emu_fence[other].load(Ordering::Relaxed),
+                    crate::queues::WHY_SHARED,
+                );
+            }
             crate::submitzones::to(crate::submitzones::Place::Execute);
             crate::hitch::execute_phase(crate::hitch::ExecutePhase::HostExecute);
             let signalled = crate::submitzones::host(|| {
@@ -11872,6 +11888,9 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if mesh_emu_used {
+                self.mesh_emu_fence[queue].store(fence, Ordering::Relaxed);
+            }
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
@@ -12525,7 +12544,7 @@ impl HostList {
         let bit = 1u64 << item.slot_index;
         let mut d = self.deferred();
         if (d.mesh_emu_batch_mask & bit) != 0
-            || d.mesh_emu_batch.len() >= crate::mesh_emu::active_ring_slots()
+            || d.mesh_emu_batch.len() >= crate::mesh_emu::batch_limit()
         {
             let items = std::mem::take(&mut d.mesh_emu_batch);
             let tail = std::mem::take(&mut d.mesh_emu_om_tail);
@@ -12575,6 +12594,7 @@ impl HostList {
     /// buffer on this list (`COMMON` on first use, else `NON_PIXEL_SHADER_RESOURCE`)
     /// and marks it as `NON_PIXEL_SHADER_RESOURCE`.
     pub(crate) fn mesh_emu_take_output(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+        self.mesh_emu_used.store(true, Ordering::Relaxed);
         let bit = 1u64 << idx;
         let mut d = self.deferred();
         if (d.mesh_emu_out_srv & bit) != 0 {
@@ -12758,6 +12778,7 @@ impl HostList {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         self.mesh_emu_holding.store(false, Ordering::Relaxed);
+        self.mesh_emu_used.store(false, Ordering::Relaxed);
         self.mesh_emu_flush_gen.store(0, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
@@ -20240,6 +20261,7 @@ pub(crate) mod pix_test_support {
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
+            mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
             mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),

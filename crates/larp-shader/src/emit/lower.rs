@@ -6851,6 +6851,67 @@ impl<'a> Lower<'a> {
             &[uav, addr, undef, culled, undef, undef, undef, mask1, align4],
         );
         self.end_guarded(at, &[]);
+        if std::env::var_os("LARP_MESH_EMU_CLEAR").is_some_and(|v| v == "1") {
+            let m = self.mesh_emu.as_ref().expect("mesh emu");
+            let v = m.vals.as_ref().expect("mesh emu init");
+            let position = m
+                .vertex_sigs
+                .iter()
+                .position(|o| o.kind == 3 && o.cols == 4)
+                .map(|i| m.vertex_offsets[i]);
+            let vertex = (v.flat_lt_verts, v.index_bytes, v.vertex_stride_bytes, m.vertex_dwords);
+            let primitive = (v.flat_lt_prims, v.prim_offset_bytes, v.prim_stride_bytes, m.prim_dwords);
+            self.mesh_emu_clear_record(uav, group_base, flat, vertex, position);
+            self.mesh_emu_clear_record(uav, group_base, flat, primitive, None);
+        }
+    }
+
+    fn mesh_emu_clear_record(
+        &mut self,
+        uav: V,
+        group_base: V,
+        flat: V,
+        record: (Option<V>, u32, u32, u32),
+        position: Option<u32>,
+    ) {
+        let (guard, offset, stride, dwords) = record;
+        if dwords == 0 {
+            return;
+        }
+        let at = self.begin_guarded(guard);
+        let c = self.cur;
+        let kstride = self.s.m.i32(stride);
+        let rel = self.s.m.bin(c, Bin::Mul, flat, kstride);
+        let base = self.s.m.bin(c, Bin::Add, group_base, rel);
+        let undef = self.s.m.undef(self.s.t.i32);
+        let align4 = self.s.m.i32(4);
+        for i in (0..dwords).step_by(4) {
+            let off = self.s.m.i32(offset + i * 4);
+            let addr = self.s.m.bin(c, Bin::Add, base, off);
+            let mut words = [self.s.m.i32(0); 4];
+            for (j, word) in words.iter_mut().enumerate() {
+                let channel = i + j as u32;
+                if let Some(pos) = position {
+                    if channel >= pos && channel < pos + 4 {
+                        *word = self.s.m.i32(if channel == pos + 3 {
+                            1.0f32.to_bits()
+                        } else {
+                            (-2.0f32).to_bits()
+                        });
+                    }
+                }
+            }
+            let mask = self.s.m.i8((1u8 << (dwords - i).min(4)) - 1);
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                self.s.t.void,
+                140,
+                &[uav, addr, undef, words[0], words[1], words[2], words[3], mask, align4],
+            );
+        }
+        self.end_guarded(at, &[]);
     }
 
     fn combine_guards(&mut self, a: Option<V>, b: Option<V>) -> Option<V> {
@@ -13115,7 +13176,7 @@ impl<'a> Lower<'a> {
                 ..
             } => {
                 let mode = interp_mode(barycentric).ok_or("pull-model interpolation")?;
-                let eval = if self.per_vertex(attribute.row) {
+                let eval = if self.per_vertex(attribute.row) && !super::no_barycentrics() {
                     // The element is read per vertex elsewhere, so it is
                     // constant: weigh its vertices with SV_Barycentrics.
                     let mut ij = [None; 2];
@@ -13295,9 +13356,28 @@ impl<'a> Lower<'a> {
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
         let is_float = self.s.inputs[id].comp == 9;
+        let native_fallback = super::no_barycentrics();
+        let native_mode = if native_fallback && is_float {
+            self.x.io.interps.iter().find_map(|(_, i)| match *i {
+                Interp::Interpolated { attribute, barycentric, .. } if attribute.row == row => {
+                    interp_mode(barycentric)
+                }
+                _ => None,
+            })
+        } else {
+            None
+        };
         let mode = match eval {
-            Eval::Mode(mode) => mode,
-            Eval::Weights { .. } if super::no_barycentrics() && is_float => 2,
+            Eval::Mode(mode) => {
+                if native_fallback && !is_float {
+                    1
+                } else if native_fallback && self.per_vertex(row) {
+                    native_mode.unwrap_or(mode)
+                } else {
+                    mode
+                }
+            }
+            Eval::Weights { .. } if super::no_barycentrics() && is_float => native_mode.unwrap_or(2),
             Eval::Weights { .. } => 1,
         };
         let e = &mut self.s.inputs[id];
@@ -13311,6 +13391,16 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
+        if native_fallback {
+            return if p0 {
+                match self.load_any_input(id, col) {
+                    Val::I32(x) => Ok(x),
+                    _ => Err("an input"),
+                }
+            } else {
+                Ok(self.s.m.i32(0))
+            };
+        }
         let v0 = self.vertex_input(id, col, 0);
         let c = self.cur;
         let mut acc = p0.then_some(v0);
@@ -15131,6 +15221,16 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            let x = if self.s.pixel && matches!(e.target, Target::Color(0)) && col < 3 && suffix == ".f32" {
+                if let Some(scale) = ps_color_scale(super::by_hash::current_hash()).filter(|v| *v != 1.0) {
+                    let scale = self.s.m.f32(scale.to_bits());
+                    self.s.m.bin(self.cur, Bin::Mul, x, scale)
+                } else {
+                    x
+                }
+            } else {
+                x
+            };
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),
@@ -15946,6 +16046,28 @@ impl<'a> Lower<'a> {
         }
         Ok(())
     }
+}
+
+fn parse_ps_color_scale(set: &str, hash: u64) -> Option<f32> {
+    set.split(',').find_map(|entry| {
+        let (id, scale) = entry.trim().split_once(':')?;
+        if id.trim().len() != 16 || u64::from_str_radix(id.trim(), 16).ok()? != hash {
+            return None;
+        }
+        scale
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && (0.25..=16.0).contains(v))
+    })
+}
+
+fn ps_color_scale(hash: u64) -> Option<f32> {
+    static SET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    parse_ps_color_scale(
+        SET.get_or_init(|| std::env::var("LARP_PS_COLOR_SCALE").unwrap_or_default()),
+        hash,
+    )
 }
 
 /// The DXIL interpolation mode of a kind of barycentrics (none for the
@@ -17036,4 +17158,19 @@ mod walked_tests {
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ps_color_scale_requires_exact_hash_and_finite_value() {
+    let hash = 0x1234567890abcdef;
+    assert_eq!(parse_ps_color_scale("1234567890abcdef:3", hash), Some(3.0));
+    assert_eq!(
+        parse_ps_color_scale("ffffffffffffffff:2,1234567890ABCDEF:4", hash),
+        Some(4.0)
+    );
+    assert_eq!(parse_ps_color_scale("1234567890abcdef:NaN", hash), None);
+    assert_eq!(parse_ps_color_scale("1234567890abcdef:100", hash), None);
+    assert_eq!(parse_ps_color_scale("1234567890abcde:3", hash), None);
+    assert_eq!(parse_ps_color_scale("ffffffffffffffff:3", hash), None);
 }

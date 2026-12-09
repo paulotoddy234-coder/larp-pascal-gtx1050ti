@@ -129,8 +129,12 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_HEAP_NONUNIFORM",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_MESH_EMU_CLEAR",
+    "LARP_MESH_EMU_GUARD_POS",
+    "LARP_PS_COLOR_SCALE",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];
