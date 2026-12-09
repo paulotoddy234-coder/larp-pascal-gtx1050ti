@@ -535,8 +535,9 @@ void sky_miss(uint3 tid3 : SV_GroupThreadID, uint tid : SV_GroupIndex) {
         s = ok ? max(s, 0.0) : 0.0;
         float l = dot(s, LUMA);
         if (ok && l > 1e-5) {
-            // Soft-cap direct sun-disc spikes so diffuse sky-dome colour dominates.
-            c = s / max(1.0, l / 12.0);
+            // Soft-cap direct sun-disc spikes and indoor-exposed cube-map values
+            // so diffuse sky-dome colour dominates.
+            c = s / max(1.0, l / 6.0);
             valid = 1.0;
         }
     }
@@ -550,7 +551,7 @@ void sky_miss(uint3 tid3 : SV_GroupThreadID, uint tid : SV_GroupIndex) {
     if (tid == 0 && sh_miss[0].a >= 4.0) {
         float3 now = sh_miss[0].rgb / sh_miss[0].a;
         float4 was = cells[SKY_MISS_SLOT];
-        cells[SKY_MISS_SLOT] = float4(was.a > 0.0 ? lerp(was.rgb, now, 0.12) : now, 1.0);
+        cells[SKY_MISS_SLOT] = float4(was.a > 0.0 ? lerp(was.rgb, now, 0.25) : now, 1.0);
     }
 }
 #endif
@@ -558,6 +559,19 @@ void sky_miss(uint3 tid3 : SV_GroupThreadID, uint tid : SV_GroupIndex) {
 #ifdef SKY_EVAL
 groupshared float4 sh_sky_a[64];
 groupshared float4 sh_sky_b[64];
+// Smooth Reinhard-like compression keeps daytime sky irradiance in a safe
+// ~0.5-1.1 range (below the ~2.0 blowout point) while staying linear for
+// dark night skies.
+float3 compress_sky(float3 raw) {
+    float rl = dot(raw, LUMA);
+    float comp_l = rl / (1.0 + rl * 0.65);
+    float3 comp = raw * (comp_l / max(rl, 1e-6));
+    if (comp_l > 1e-4) {
+        float3 chroma = clamp(comp / comp_l, 0.55, 1.45);
+        comp = lerp(float3(1.0, 1.0, 1.0), chroma, 0.65) * comp_l;
+    }
+    return comp;
+}
 // Estimate outdoorness, sky-dome irradiance (combining visible sky cells in
 // `CS_CacheScreenSpaceRadiance` and the `CS_RayMiss` sky-cube fallback), and
 // bright-surface RMS luminance across the 64x36 cell grid.
@@ -618,11 +632,12 @@ void sky_eval(uint tid : SV_GroupIndex) {
         // Require actual sky pixels (`z >= 999m`) to raise `outdoor` so large
         // closed interiors (warehouses/halls with far walls under a roof) stay
         // at 0. Once outdoors, hold slowly while the upper half still sees
-        // open outdoor distances (`>= 25m`), and decay promptly indoors.
-        float sky_now = smoothstep(0.02, 0.10, sky_frac);
+        // open outdoor distances (`>= 25m`), and decay gradually when looking
+        // down at shadowed ground or walking indoors.
+        float sky_now = smoothstep(0.012, 0.08, sky_frac);
         float4 was_sky = cells[SKY_STATE_SLOT];
         float4 was_meta = cells[SKY_META_SLOT];
-        float decay_rate = upper_far_frac > 0.15 ? 0.01 : 0.05;
+        float decay_rate = upper_far_frac > 0.10 ? 0.004 : 0.015;
         float out_rate = sky_now > was_sky.a ? 0.20 : decay_rate;
         float outdoor = (was_meta.w > 0.0) ? lerp(was_sky.a, sky_now, out_rate) : sky_now;
         float bright_rms = (was_meta.w > 0.0) ? lerp(was_meta.x, bright_rms_now, 0.06) : bright_rms_now;
@@ -630,46 +645,37 @@ void sky_eval(uint tid : SV_GroupIndex) {
         // Visible sky cells only count when at least half of sky-depth cells
         // carry non-zero radiance (guards against silhouette bleed if the
         // radiance buffer leaves sky pixels black).
-        bool has_vis = (sky_frac > 0.02) && (tot_sky_lit >= max(8.0, tot_sky_n * 0.5));
-        float3 vis_sky = has_vis ? (tot_sky_sum / max(tot_sky_lit, 1.0)) : 0.0;
-        float vis_l = dot(vis_sky, LUMA);
+        bool has_vis = (sky_frac > 0.012) && (tot_sky_lit >= max(8.0, tot_sky_n * 0.5));
+        float3 vis_sky = has_vis ? compress_sky(tot_sky_sum / max(tot_sky_lit, 1.0)) : 0.0;
 
         // `CS_RayMiss` carries the sky cube map even indoors (at boosted indoor
         // auto-exposure), so only ingest it while actual sky pixels confirm an
-        // outdoor view.
+        // outdoor view. Compress each source before blending so a scale
+        // difference between `CS_RayMiss` and screen radiance cannot skew it.
         float4 miss_cell = cells[SKY_MISS_SLOT];
-        bool has_miss = (sky_frac > 0.02) && (miss_cell.a > 0.0);
-        float3 miss_sky = has_miss ? max(miss_cell.rgb, 0.0) : 0.0;
-        float miss_l = dot(miss_sky, LUMA);
+        bool has_miss = (sky_frac > 0.012) && (miss_cell.a > 0.0);
+        float3 miss_sky = has_miss ? compress_sky(max(miss_cell.rgb, 0.0)) : 0.0;
 
-        float3 raw_sky = 0.0;
+        float3 comp_sky = 0.0;
         bool have_sky = false;
         if (has_vis && has_miss) {
-            float w_vis = vis_l / max(vis_l + miss_l, 1e-5);
-            raw_sky = lerp(miss_sky, vis_sky, w_vis);
+            comp_sky = lerp(vis_sky, miss_sky, 0.5);
             have_sky = true;
         } else if (has_vis) {
-            raw_sky = vis_sky;
+            comp_sky = vis_sky;
             have_sky = true;
         } else if (has_miss) {
-            raw_sky = miss_sky;
+            comp_sky = miss_sky;
             have_sky = true;
         }
 
         float3 sky_rgb = was_sky.rgb;
         float sky_valid = was_meta.z;
         if (have_sky) {
-            // Smooth Reinhard-like compression keeps daytime sky irradiance in
-            // a safe ~0.5-1.1 range (below the ~2.0 blowout point) while
-            // staying linear for dark night skies.
-            float rl = dot(raw_sky, LUMA);
-            float comp_l = rl / (1.0 + rl * 0.65);
-            float3 comp_sky = raw_sky * (comp_l / max(rl, 1e-6));
-            if (comp_l > 1e-4) {
-                float3 chroma = clamp(comp_sky / comp_l, 0.55, 1.45);
-                comp_sky = lerp(float3(1.0, 1.0, 1.0), chroma, 0.65) * comp_l;
-            }
-            sky_rgb = (sky_valid > 0.5) ? lerp(sky_rgb, comp_sky, 0.08) : comp_sky;
+            // Snap immediately when first stepping outdoors so stale daytime
+            // sky colour cannot flash when leaving an interior at night.
+            float sky_rate = (sky_valid < 0.5 || was_sky.a < 0.05) ? 1.0 : 0.08;
+            sky_rgb = lerp(sky_rgb, comp_sky, sky_rate);
             sky_valid = 1.0;
         }
 
@@ -1792,48 +1798,81 @@ mod tests {
             }
             comp
         };
-        let eval_sky_floor = |sky_strength: f32, sky_frac: f32, raw_sky: Option<[f32; 3]>, ny: f32, open: f32| {
+        let eval_sky_floor = |sky_strength: f32,
+                              sky_frac: f32,
+                              vis_sky: Option<[f32; 3]>,
+                              miss_sky: Option<[f32; 3]>,
+                              room_luma: f32,
+                              bright_rms: f32,
+                              ny: f32,
+                              open: f32| {
             if sky_strength <= 0.0 {
                 return [0.0; 3];
             }
-            let outdoor = smoothstep(0.02, 0.10, sky_frac);
+            let outdoor = smoothstep(0.012, 0.08, sky_frac);
             if outdoor <= 1e-3 {
                 return [0.0; 3];
             }
-            let sky_col = raw_sky.map(compress_sky).unwrap_or([0.0; 3]);
+            let sky_base = match (vis_sky.map(compress_sky), miss_sky.map(compress_sky)) {
+                (Some(v), Some(m)) => [0.5 * (v[0] + m[0]), 0.5 * (v[1] + m[1]), 0.5 * (v[2] + m[2])],
+                (Some(v), None) => v,
+                (None, Some(m)) => m,
+                (None, None) => {
+                    let rel_luma = (room_luma.max(bright_rms * 0.65) * 0.65).min(0.85);
+                    [1.0 * rel_luma, 0.96 * rel_luma, 0.92 * rel_luma]
+                }
+            };
             let hemi = 0.22 + (1.0 - 0.22) * (0.5 + 0.5 * ny).clamp(0.0, 1.0);
             let s = sky_strength * outdoor * hemi * open;
-            [sky_col[0] * s, sky_col[1] * s, sky_col[2] * s]
+            [sky_base[0] * s, sky_base[1] * s, sky_base[2] * s]
         };
 
         // Default off: exact zero contribution everywhere.
-        let off = eval_sky_floor(0.0, 0.25, Some([0.8, 1.1, 1.5]), 1.0, 1.0);
+        let off = eval_sky_floor(0.0, 0.25, Some([0.8, 1.1, 1.5]), None, 0.6, 1.0, 1.0, 1.0);
         assert_eq!(off, [0.0; 3]);
 
         // Daytime outdoors: shadowed upward ground gets plausible sky irradiance (~0.4-0.9),
         // stronger than vertical walls and much stronger than undersides.
-        let day_sky = [0.6, 0.95, 1.4];
-        let ground = dot_luma(eval_sky_floor(1.0, 0.20, Some(day_sky), 0.95, 1.0));
-        let plants = dot_luma(eval_sky_floor(1.0, 0.20, Some(day_sky), 0.5, 0.65));
-        let wall = dot_luma(eval_sky_floor(1.0, 0.20, Some(day_sky), 0.0, 0.9));
-        let under = dot_luma(eval_sky_floor(1.0, 0.20, Some(day_sky), -0.95, 0.6));
-        assert!((0.40..=0.85).contains(&ground), "ground sky floor {ground} out of daytime range");
-        assert!(plants > 0.20 && plants < ground, "plants {plants} vs ground {ground}");
+        let day_vis = [0.6, 0.95, 1.4];
+        let day_miss = [1.0, 1.4, 2.0];
+        let ground = dot_luma(eval_sky_floor(1.0, 0.20, Some(day_vis), Some(day_miss), 0.7, 1.1, 0.95, 1.0));
+        let plants = dot_luma(eval_sky_floor(1.0, 0.20, Some(day_vis), Some(day_miss), 0.7, 1.1, 0.5, 0.65));
+        let wall = dot_luma(eval_sky_floor(1.0, 0.20, Some(day_vis), Some(day_miss), 0.7, 1.1, 0.0, 0.9));
+        let under = dot_luma(eval_sky_floor(1.0, 0.20, Some(day_vis), Some(day_miss), 0.7, 1.1, -0.95, 0.6));
+        assert!((0.45..=0.85).contains(&ground), "ground sky floor {ground} out of daytime range");
+        assert!(plants > 0.22 && plants < ground, "plants {plants} vs ground {ground}");
         assert!(wall < ground && under < wall, "expected ground {ground} > wall {wall} > under {under}");
+
+        // Under tree canopy (3% visible sky) still lifts shadowed ground meaningfully.
+        let canopy = dot_luma(eval_sky_floor(1.0, 0.03, Some(day_vis), Some(day_miss), 0.4, 0.9, 0.95, 0.85));
+        assert!(canopy > 0.08 && canopy < ground, "canopy sky floor {canopy} should be gentle and non-zero");
+
+        // Relative scene-luminance fallback when neither visible sky nor CS_RayMiss is available.
+        let fallback_day = dot_luma(eval_sky_floor(1.0, 0.20, None, None, 0.65, 1.1, 0.95, 1.0));
+        assert!((0.35..=0.60).contains(&fallback_day), "daytime relative fallback {fallback_day} out of range");
 
         // Daytime indoor room (and closed warehouse): no sky pixels -> zero sky floor even if
         // CS_RayMiss reads boosted indoor-exposed sky [15, 20, 30].
-        let indoor = dot_luma(eval_sky_floor(1.0, 0.0, Some([15.0, 20.0, 30.0]), 1.0, 1.0));
+        let indoor = dot_luma(eval_sky_floor(1.0, 0.0, None, Some([15.0, 20.0, 30.0]), 0.05, 0.1, 1.0, 1.0));
         assert_eq!(indoor, 0.0);
-        let small_window = dot_luma(eval_sky_floor(1.0, 0.015, Some([15.0, 20.0, 30.0]), 1.0, 1.0));
+        let small_window = dot_luma(eval_sky_floor(1.0, 0.01, None, Some([15.0, 20.0, 30.0]), 0.05, 0.1, 1.0, 1.0));
         assert_eq!(small_window, 0.0);
 
         // Outdoors at night: sky dome is dark even if streetlights are on screen.
-        let night = dot_luma(eval_sky_floor(1.0, 0.25, Some([0.01, 0.015, 0.03]), 1.0, 1.0));
+        let night = dot_luma(eval_sky_floor(
+            1.0,
+            0.25,
+            Some([0.01, 0.015, 0.03]),
+            Some([0.02, 0.03, 0.05]),
+            0.20,
+            0.35,
+            1.0,
+            1.0,
+        ));
         assert!(night < 0.04, "night sky floor {night} should stay dark");
 
         // Extreme near-sun glare stays compressed below blowout (~2.0).
-        let glare = dot_luma(eval_sky_floor(1.0, 0.30, Some([12.0, 12.0, 12.0]), 1.0, 1.0));
+        let glare = dot_luma(eval_sky_floor(1.0, 0.30, Some([12.0, 12.0, 12.0]), Some([12.0, 12.0, 12.0]), 1.2, 1.8, 1.0, 1.0));
         assert!(glare < 1.55, "compressed sky glare {glare} must stay below blowout");
     }
 
