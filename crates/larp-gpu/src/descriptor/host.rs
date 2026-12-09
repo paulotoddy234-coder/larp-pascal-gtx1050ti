@@ -3142,6 +3142,13 @@ fn buffer_uav(
     buffer.CounterOffsetInBytes = 0;
     let width = shadow.host_shape().0;
     let unit = if window.is_some() { 4 } else { element };
+    if window.is_some() && buffer.NumElements == 0 {
+        // The console lets a raw view name zero elements meaning "to the end of
+        // the buffer"; the host refuses a zero-count raw view (the slot was left
+        // null and every read of it zero -> flicker). Name the room instead.
+        buffer.NumElements =
+            u32::try_from((width / unit).saturating_sub(buffer.FirstElement)).unwrap_or(u32::MAX);
+    }
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;

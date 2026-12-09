@@ -1727,9 +1727,18 @@ impl Store {
     }
 
     /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
+    /// bytes, none with nothing kept. Size-aware (v1.5 diet): among the
+    /// `WINDOW` oldest kept, the largest leaves — the same bytes freed with
+    /// fewer drops, so less re-stream churn when the budget asks for room.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+        const WINDOW: usize = 32;
+        let tick = *self
+            .kept
+            .iter()
+            .take(WINDOW)
+            .max_by_key(|(_, name)| self.by_name.get(*name).map_or(0, |s| s.bytes))
+            .map(|(tick, _)| tick)?;
+        let name = self.kept.remove(&tick)?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
