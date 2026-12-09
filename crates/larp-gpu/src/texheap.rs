@@ -142,6 +142,7 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(block_bytes());
+    let started = std::time::Instant::now();
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -157,6 +158,7 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    let alloc_us = started.elapsed().as_micros() as u64;
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -167,6 +169,11 @@ pub(crate) fn texture(
             );
         });
         return None;
+    }
+    if how & 3 != 0 {
+        crate::hitch::note_heap_alloc(bytes, alloc_us);
+    } else {
+        crate::hitch::note_resource_alloc(bytes, alloc_us);
     }
     match how & 3 {
         1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),

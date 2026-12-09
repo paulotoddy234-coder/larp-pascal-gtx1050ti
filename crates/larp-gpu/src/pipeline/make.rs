@@ -903,7 +903,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
-    BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    let waited_us = waited.as_micros() as u64;
+    BLOCKED_US.fetch_add(waited_us, Ordering::Relaxed);
+    crate::hitch::note_pipeline_wait(waited_us, here);
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -1761,11 +1763,11 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// with nothing counted yet and waited the whole half second, 2.5 s of
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame).
-fn run_with_frame_budget(
+fn run_with_frame_budget_inner(
     spent_lock: &Mutex<(u64, Duration)>,
     budget: Duration,
     frame: u64,
-    f: impl FnOnce(Duration),
+    f: impl FnOnce(Duration) -> bool,
 ) {
     let left = {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1780,9 +1782,11 @@ fn run_with_frame_budget(
         return;
     }
     let started = Instant::now();
-    f(left);
+    let made_here = f(left);
     let whole = started.elapsed();
-    BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
+    let whole_us = whole.as_micros() as u64;
+    BLOCKED_US.fetch_add(whole_us, Ordering::Relaxed);
+    crate::hitch::note_pipeline_wait(whole_us, made_here);
     let waited = whole.min(left);
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1792,7 +1796,19 @@ fn run_with_frame_budget(
         }
     }
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::PipelineWaitUs, whole.as_micros() as u64);
+    crate::copystat::add(crate::copystat::C::PipelineWaitUs, whole_us);
+}
+
+fn run_with_frame_budget(
+    spent_lock: &Mutex<(u64, Duration)>,
+    budget: Duration,
+    frame: u64,
+    f: impl FnOnce(Duration),
+) {
+    run_with_frame_budget_inner(spent_lock, budget, frame, |left| {
+        f(left);
+        false
+    });
 }
 
 fn wait(p: &Pending, frame: u64) {
@@ -1800,13 +1816,15 @@ fn wait(p: &Pending, frame: u64) {
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
+    run_with_frame_budget_inner(&SPENT, WAIT_BUDGET, frame, |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
         if !p.computes() && claim(p) {
             make_here(p);
+            true
         } else {
             until_made(p, left);
+            false
         }
     });
 }

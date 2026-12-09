@@ -127,6 +127,7 @@ impl Fence {
         }
         settle();
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        let waiting = (self.value.load(Ordering::Acquire) < value).then(std::time::Instant::now);
         #[cfg(test)]
         self.blocked.fetch_add(1, Ordering::Relaxed);
         let _waiters = self
@@ -135,6 +136,12 @@ impl Fence {
             .unwrap_or_else(|e| e.into_inner());
         #[cfg(test)]
         self.blocked.fetch_sub(1, Ordering::Relaxed);
+        if let Some(started) = waiting {
+            crate::hitch::note_fence_wait(
+                crate::hitch::FenceWait::TitleFenceNull,
+                started.elapsed().as_micros() as u64,
+            );
+        }
         S_OK
     }
 }

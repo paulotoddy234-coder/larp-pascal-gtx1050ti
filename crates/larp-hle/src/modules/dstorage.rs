@@ -671,7 +671,13 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
+        let read_started = std::time::Instant::now();
         let result = execute(&job.request, job.into.as_ref());
+        larp_gpu::hitch::note_dstorage_read(
+            u64::from(job.request.destination_size),
+            read_started.elapsed().as_micros() as u64,
+            result.is_ok(),
+        );
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
