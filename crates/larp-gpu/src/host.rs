@@ -1240,6 +1240,53 @@ mod host_ram_floor_tests {
     }
 }
 
+#[cfg(test)]
+mod ram_flags_tests {
+    use super::*;
+
+    #[test]
+    fn scratch_spare_mb_parser_keeps_default_and_accepts_zero_to_cap() {
+        assert_eq!(parse_scratch_spare_bytes(None), SPARE_MOST);
+        assert_eq!(parse_scratch_spare_bytes(Some("")), SPARE_MOST);
+        assert_eq!(parse_scratch_spare_bytes(Some("abc")), SPARE_MOST);
+        assert_eq!(parse_scratch_spare_bytes(Some("129")), SPARE_MOST);
+        assert_eq!(parse_scratch_spare_bytes(Some("0")), 0);
+        assert_eq!(parse_scratch_spare_bytes(Some(" 16 ")), 16 << 20);
+        assert_eq!(parse_scratch_spare_bytes(Some("128")), SPARE_MOST);
+    }
+
+    #[test]
+    fn pc_heap_and_pieces_upload_parsers_keep_defaults_when_unset() {
+        assert_eq!(crate::heaps::parse_pc_heap_bytes(None), 128 << 20);
+        assert_eq!(crate::heaps::parse_pc_heap_bytes(Some("3")), 128 << 20);
+        assert_eq!(crate::heaps::parse_pc_heap_bytes(Some("16")), 16 << 20);
+        assert_eq!(crate::heaps::parse_pc_heap_bytes(Some("129")), 128 << 20);
+
+        assert_eq!(crate::pieces::parse_upload_bytes(None), 32 << 20);
+        assert_eq!(crate::pieces::parse_upload_bytes(Some("3")), 32 << 20);
+        assert_eq!(crate::pieces::parse_upload_bytes(Some("8")), 8 << 20);
+        assert_eq!(crate::pieces::parse_upload_bytes(Some("33")), 32 << 20);
+
+        // Default upload size preserves exact original thresholds (32 / 8 / 256 MiB).
+        assert_eq!(crate::pieces::upload_limits_for(32 << 20), (32 << 20, 8 << 20, 256 << 20));
+        // Lowered upload size scales own-upload threshold and in-flight cap down.
+        assert_eq!(crate::pieces::upload_limits_for(8 << 20), (8 << 20, 4 << 20, 32 << 20));
+        assert_eq!(crate::pieces::upload_limits_for(16 << 20), (16 << 20, 8 << 20, 64 << 20));
+        assert_eq!(crate::pieces::upload_limits_for(4 << 20), (4 << 20, 2 << 20, 32 << 20));
+    }
+
+    #[test]
+    fn process_memory_reports_nonzero_commit_and_working_set() {
+        let m = process_memory();
+        assert!(m.commit > 0, "expected nonzero process commit");
+        assert!(m.working_set > 0, "expected nonzero working set");
+        assert!(m.private_resident > 0, "expected nonzero private resident");
+        if let Some((used, limit)) = m.system_commit {
+            assert!(used > 0 && limit >= used, "unexpected system commit {used}/{limit}");
+        }
+    }
+}
+
 /// How many references are held on a host object (its COM count): ours
 /// all, since the host's views and commands hold none. A buffer or texture
 /// with one is held by its owner alone: no descriptor slot keeps it
@@ -2373,6 +2420,72 @@ pub(crate) fn private_resident() -> u64 {
     // to the peak of `PagefileUsage`.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb) };
     c.pagefile as u64
+}
+
+/// Process and host system memory snapshot for the periodic 60 s memory report
+/// (`crate::shadow::memory_line`), off the hot frame path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProcessMemory {
+    /// Committed private bytes (`PROCESS_MEMORY_COUNTERS.PagefileUsage`, same
+    /// figure as the F9 overlay's Commit row).
+    pub(crate) commit: u64,
+    /// Total resident working set (`PROCESS_MEMORY_COUNTERS.WorkingSetSize`).
+    pub(crate) working_set: u64,
+    /// Private resident working set (`PrivateWorkingSetSize` or fallback).
+    pub(crate) private_resident: u64,
+    /// Host-wide `(commit_used, commit_limit)` in bytes from `K32GetPerformanceInfo`.
+    pub(crate) system_commit: Option<(u64, u64)>,
+    /// Available host physical RAM in bytes from `GlobalMemoryStatusEx`.
+    pub(crate) avail_phys: Option<u64>,
+}
+
+/// Reads process commit, working set, private resident bytes, system commit,
+/// and available physical RAM.
+pub(crate) fn process_memory() -> ProcessMemory {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
+        PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    let mut perf = PERFORMANCE_INFORMATION {
+        cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `perf` is a writable `PERFORMANCE_INFORMATION` of its declared size.
+    let system_commit = (unsafe { K32GetPerformanceInfo(&mut perf, perf.cb) } != 0).then(|| {
+        let page = perf.PageSize as u64;
+        ((perf.CommitTotal as u64).saturating_mul(page), (perf.CommitLimit as u64).saturating_mul(page))
+    });
+    ProcessMemory {
+        commit: c.PagefileUsage as u64,
+        working_set: c.WorkingSetSize as u64,
+        private_resident: private_resident(),
+        system_commit,
+        avail_phys: available_physical_ram(),
+    }
+}
+
+/// Lock-free title memory totals from `larp-hle` (`xmem`):
+/// `[physical_allocated_bytes, physical_committed_bytes, default_heap_bytes]`.
+pub type TitleMemoryStats = fn() -> [u64; 3];
+
+static TITLE_MEMORY_STATS: OnceLock<TitleMemoryStats> = OnceLock::new();
+
+/// Registers the callback that reports `xmem` physical-page and heap byte
+/// totals for the 60 s `host ram:` log line.
+pub fn set_title_memory_stats(stats: TitleMemoryStats) {
+    let _ = TITLE_MEMORY_STATS.set(stats);
+}
+
+/// Reads the registered `xmem` totals if `larp-hle` installed them.
+pub(crate) fn title_memory_stats() -> Option<[u64; 3]> {
+    TITLE_MEMORY_STATS.get().map(|f| f())
 }
 
 /// What the runtime does when the host GPU fails for good: report it like a
@@ -4196,6 +4309,29 @@ const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
 
+/// Parses `LARP_SCRATCH_SPARE_MB` (`0..=128` MiB). Unset or invalid keeps
+/// [`SPARE_MOST`] so default behavior is unchanged; smaller values reduce idle
+/// list-scratch upload memory held in host PC RAM.
+pub(crate) fn parse_scratch_spare_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb <= (SPARE_MOST >> 20))
+        .map_or(SPARE_MOST, |mb| mb << 20)
+}
+
+fn scratch_spare_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let bytes = parse_scratch_spare_bytes(std::env::var("LARP_SCRATCH_SPARE_MB").ok().as_deref());
+        if bytes != SPARE_MOST {
+            tracing::info!(
+                scratch_spare_mb = bytes >> 20,
+                "list scratch: spare upload cap set via LARP_SCRATCH_SPARE_MB"
+            );
+        }
+        bytes
+    })
+}
+
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
 // reset or dropped, for the next list ([`SPARE`]). A list that kept every
@@ -4302,10 +4438,11 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         return;
     }
     let mut freed = Vec::new();
+    let spare_most = scratch_spare_most();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, spare_most) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);

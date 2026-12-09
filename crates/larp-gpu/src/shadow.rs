@@ -771,12 +771,38 @@ fn pooled(n: usize) -> Vec<u8> {
 /// Maximum total capacity (64 MiB) and single-buffer ceiling retained in [`POOL`].
 const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
 
+/// Parses `LARP_SNAPSHOT_POOL_MB` (`0..=64` MiB). Unset or invalid keeps
+/// [`SNAPSHOT_POOL_KEPT`] so default behavior is unchanged; smaller values
+/// reduce idle CPU snapshot buffers retained in host RAM.
+pub(crate) fn parse_snapshot_pool_bytes(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&mb| mb <= (SNAPSHOT_POOL_KEPT >> 20))
+        .map_or(SNAPSHOT_POOL_KEPT, |mb| mb << 20)
+}
+
+fn snapshot_pool_kept() -> usize {
+    static KEPT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| {
+        let bytes = parse_snapshot_pool_bytes(std::env::var("LARP_SNAPSHOT_POOL_MB").ok().as_deref());
+        if bytes != SNAPSHOT_POOL_KEPT {
+            tracing::info!(
+                snapshot_pool_mb = bytes >> 20,
+                "shadow: snapshot pool ceiling set via LARP_SNAPSHOT_POOL_MB"
+            );
+        }
+        bytes
+    })
+}
+
 /// Returns a snapshot buffer to the pool: refuses zero-capacity buffers and
-/// single buffers larger than [`SNAPSHOT_POOL_KEPT`], keeps at most 8 buffers
-/// totaling at most [`SNAPSHOT_POOL_KEPT`] bytes, and drops evictions outside
-/// [`POOL`]'s lock.
+/// single buffers larger than `limit`, keeps at most 8 buffers totaling at
+/// most `limit` bytes, and drops evictions outside [`POOL`]'s lock.
 fn give_back(v: Vec<u8>) {
-    if v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT {
+    give_back_with_limit(v, snapshot_pool_kept());
+}
+
+fn give_back_with_limit(v: Vec<u8>, limit: usize) {
+    if limit == 0 || v.capacity() == 0 || v.capacity() > limit {
         return;
     }
     let dropped = {
@@ -792,7 +818,7 @@ fn give_back(v: Vec<u8>) {
         let mut i = 0;
         while i < pool.len() {
             let next = total.saturating_add(pool[i].capacity());
-            if next <= SNAPSHOT_POOL_KEPT {
+            if next <= limit {
                 total = next;
                 i += 1;
             } else {
@@ -1748,6 +1774,121 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+    // Periodic host RAM / commit breakdown (every 60 s at INFO) so commit,
+    // working set, and the largest layer vs title RAM categories are visible
+    // in normal gameplay logs. Uses `host_if_initialized` so telemetry never
+    // creates a D3D12 device on its own.
+    let proc_mem = crate::host::process_memory();
+    let shared_gpu = crate::host::host_if_initialized()
+        .and_then(|h| h.video_memory_groups())
+        .map(|g| [g[1][1], g[1][0]]);
+    let account = crate::hostmem::now();
+    let pc_total = account.total(crate::hostmem::Place::Pc);
+    let pc_free = account.free[crate::hostmem::Place::Pc as usize];
+    let pc_pools: Vec<(&str, u64)> = account
+        .largest(crate::hostmem::Place::Pc)
+        .into_iter()
+        .map(|(p, b)| (p.name(), b))
+        .collect();
+    let shaders = crate::pipeline::kept();
+    let scratch_spare = crate::host::ALIVE[4].load(Ordering::Relaxed);
+    let pager_committed = crate::pager::committed_bytes();
+    let wc_committed = crate::wcdemand::committed_bytes();
+    let xmem = crate::host::title_memory_stats();
+    tracing::info!(
+        "{}",
+        format_host_ram_line(
+            &proc_mem,
+            shared_gpu,
+            pc_total,
+            pc_free,
+            &pc_pools,
+            shaders,
+            scratch_spare,
+            kept,
+            pager_committed,
+            wc_committed,
+            xmem,
+        )
+    );
+}
+
+/// Formats the 60 s `host ram:` INFO breakdown showing process commit, working
+/// set, host-wide commit headroom, shared GPU memory, largest layer PC-RAM
+/// categories, and tracked title memory.
+fn format_host_ram_line(
+    proc_mem: &crate::host::ProcessMemory,
+    shared_gpu: Option<[u64; 2]>,
+    pc_total: u64,
+    pc_free: u64,
+    pc_pools: &[(&str, u64)],
+    shaders: [u64; 4],
+    scratch_spare: u64,
+    snapshot_kept: u64,
+    pager_committed: u64,
+    wc_committed: u64,
+    xmem: Option<[u64; 3]>,
+) -> String {
+    use std::fmt::Write;
+    let mb = |b: u64| b >> 20;
+    let mut out = format!(
+        "  host ram: commit {} MB, working set {} MB (private resident {} MB)",
+        mb(proc_mem.commit),
+        mb(proc_mem.working_set),
+        mb(proc_mem.private_resident),
+    );
+    if let Some((used, limit)) = proc_mem.system_commit {
+        let _ = write!(out, ", system commit {}/{} MB", mb(used), mb(limit));
+    }
+    if let Some(avail) = proc_mem.avail_phys {
+        let _ = write!(out, ", avail phys {} MB", mb(avail));
+    }
+    if let Some([used, budget]) = shared_gpu {
+        let _ = write!(out, "; shared GPU {}/{} MB", mb(used), mb(budget));
+    }
+    // Sort layer PC-RAM categories (pools + free heap space) largest first.
+    let mut parts: Vec<(&str, u64)> = pc_pools.iter().copied().filter(|&(_, b)| b >= (1 << 20)).collect();
+    if pc_free >= (1 << 20) {
+        parts.push(("heaps free", pc_free));
+    }
+    parts.sort_by_key(|&(_, b)| std::cmp::Reverse(b));
+    let _ = write!(out, "; layer PC {} MB", mb(pc_total));
+    if !parts.is_empty() {
+        out.push_str(" (");
+        for (i, (name, bytes)) in parts.iter().take(6).enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{name} {} MB", mb(*bytes));
+        }
+        out.push(')');
+    }
+    let shader_total = shaders[1].saturating_add(shaders[3]);
+    let _ = write!(
+        out,
+        "; shaders {} MB (containers {} MB, dxil {} MB), scratch spare {} MB, snapshots {} MB",
+        mb(shader_total),
+        mb(shaders[1]),
+        mb(shaders[3]),
+        mb(scratch_spare),
+        mb(snapshot_kept),
+    );
+    let _ = write!(
+        out,
+        "; title: pager {} MB, wc-heap {} MB",
+        mb(pager_committed),
+        mb(wc_committed),
+    );
+    if let Some([phys_alloc, phys_commit, xmem_heap]) = xmem {
+        let _ = write!(
+            out,
+            ", xmem phys {} MB alloc / {} MB committed, xmem heap {} MB",
+            mb(phys_alloc),
+            mb(phys_commit),
+            mb(xmem_heap),
+        );
+    }
+    out
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -5005,6 +5146,63 @@ mod tests {
         assert_eq!(POOL.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
         drop(reused);
         let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    #[test]
+    fn snapshot_pool_mb_parser_and_lowered_limit_work() {
+        assert_eq!(parse_snapshot_pool_bytes(None), SNAPSHOT_POOL_KEPT);
+        assert_eq!(parse_snapshot_pool_bytes(Some("")), SNAPSHOT_POOL_KEPT);
+        assert_eq!(parse_snapshot_pool_bytes(Some("abc")), SNAPSHOT_POOL_KEPT);
+        assert_eq!(parse_snapshot_pool_bytes(Some("65")), SNAPSHOT_POOL_KEPT);
+        assert_eq!(parse_snapshot_pool_bytes(Some("0")), 0);
+        assert_eq!(parse_snapshot_pool_bytes(Some(" 16 ")), 16 << 20);
+        assert_eq!(parse_snapshot_pool_bytes(Some("64")), SNAPSHOT_POOL_KEPT);
+
+        let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+        // Zero limit keeps nothing.
+        give_back_with_limit(Vec::with_capacity(4 << 20), 0);
+        assert!(POOL.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        // 8 MiB limit keeps one 6 MiB buffer and drops the second.
+        give_back_with_limit(Vec::with_capacity(6 << 20), 8 << 20);
+        give_back_with_limit(Vec::with_capacity(6 << 20), 8 << 20);
+        assert_eq!(POOL.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+        let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    #[test]
+    fn host_ram_line_reports_commit_working_set_layer_and_title_categories() {
+        let mib = |n: u64| n << 20;
+        let line = format_host_ram_line(
+            &crate::host::ProcessMemory {
+                commit: mib(13_800),
+                working_set: mib(5_100),
+                private_resident: mib(4_600),
+                system_commit: Some((mib(16_400), mib(20_480))),
+                avail_phys: Some(mib(620)),
+            },
+            Some([mib(1_024), mib(3_686)]),
+            mib(1_850),
+            mib(410),
+            &[("copies of title memory", mib(920)), ("uploads", mib(240))],
+            [100, mib(180), 80, mib(130)],
+            mib(128),
+            mib(64),
+            mib(2_000),
+            mib(480),
+            Some([mib(6_240), mib(1_820), mib(320)]),
+        );
+        for part in [
+            "  host ram: commit 13800 MB, working set 5100 MB (private resident 4600 MB)",
+            "system commit 16400/20480 MB",
+            "avail phys 620 MB",
+            "shared GPU 1024/3686 MB",
+            "layer PC 1850 MB (copies of title memory 920 MB, heaps free 410 MB, uploads 240 MB)",
+            "shaders 310 MB (containers 180 MB, dxil 130 MB)",
+            "scratch spare 128 MB, snapshots 64 MB",
+            "title: pager 2000 MB, wc-heap 480 MB, xmem phys 6240 MB alloc / 1820 MB committed, xmem heap 320 MB",
+        ] {
+            assert!(line.contains(part), "{part:?} not in {line}");
+        }
     }
 
     /// The memory line's count of windows: each copy once, and apart those

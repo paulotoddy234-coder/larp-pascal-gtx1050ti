@@ -86,6 +86,42 @@ fn records(kind: u32) -> bool {
 static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Bytes of physical pages allocated and not freed yet.
 static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Bytes of non-alias physical pages currently committed on the host.
+static PHYSICAL_COMMITTED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Parses `LARP_XMEM_LAZY_PHYSICAL` (OFF by default). When enabled, non-alias
+/// `XMemAllocatePhysicalPages` sections are created with `SEC_RESERVE` and
+/// committed page-by-page on first `XMemMapPhysicalPages` instead of charging
+/// the entire multi-GiB section to Windows commit upfront.
+pub(crate) fn parse_lazy_physical(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn lazy_physical_pages() -> bool {
+    static LAZY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LAZY.get_or_init(|| {
+        let on = parse_lazy_physical(std::env::var("LARP_XMEM_LAZY_PHYSICAL").ok().as_deref());
+        if on {
+            tracing::info!(
+                "physical pages: reserving sections on demand without upfront commit (LARP_XMEM_LAZY_PHYSICAL=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Lock-free title memory totals for `larp-gpu`'s 60 s `host ram:` report:
+/// `[physical_allocated_bytes, physical_committed_bytes, default_heap_bytes]`.
+fn title_memory_stats() -> [u64; 3] {
+    [
+        PHYSICAL_BYTES.load(Ordering::Relaxed) as u64,
+        PHYSICAL_COMMITTED_BYTES.load(Ordering::Relaxed) as u64,
+        HEAP_BYTES.load(Ordering::Relaxed) as u64,
+    ]
+}
 
 /// The committed private bytes of `reservations`; a reservation found
 /// released is forgotten and counts nothing.
@@ -719,10 +755,17 @@ const PAGE: usize = 64 << 10;
 /// A section, and which of its pages are committed (a bit each, in order;
 /// `commit`; all of them from the start in a section committed whole): once
 /// committed through any view, a page is committed for all.
-/// Then its bytes, which of its places hold a page, and whether it is the
-/// alias pool's ([`alias_pool_pages`]): a view of such a section is not
-/// committed when it is mapped.
-struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
+/// Then its bytes, which of its places hold a page, whether it is the
+/// alias pool's ([`alias_pool_pages`], whose views stay uncommitted), and how
+/// many bytes of this section are counted in [`PHYSICAL_COMMITTED_BYTES`].
+struct Section(
+    HANDLE,
+    Box<[std::sync::atomic::AtomicU64]>,
+    usize,
+    Mutex<Places>,
+    bool,
+    AtomicUsize,
+);
 
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
@@ -850,6 +893,10 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
+        let committed = *self.5.get_mut();
+        if committed > 0 {
+            PHYSICAL_COMMITTED_BYTES.fetch_sub(committed, Ordering::Relaxed);
+        }
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.0) };
     }
@@ -1014,15 +1061,29 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     // SAFETY: checked non-null.
     let n = unsafe { *count };
+    if allocate_physical_pages(flags, n, lazy_physical_pages(), pages) {
+        1
+    } else {
+        if n > 0 && n.checked_mul(PAGE).is_some() {
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+        }
+        0
+    }
+}
+
+fn allocate_physical_pages(flags: u64, n: usize, lazy_opt_in: bool, pages: *mut usize) -> bool {
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
-        return 0;
+        return false;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
+    // A pagefile-backed section of `size` bytes, committed whole by default.
+    // Under Wine it is a sparse file, free until touched; on Windows it is
     // charged to the commit limit at once, and the title asks for 6.1 GiB
     // at a time, which a busy host may not have (errors 1450, 1455): then a
     // reserved section, its pages committed when first mapped or written
-    // (`commit`).
+    // (`commit`). With `LARP_XMEM_LAZY_PHYSICAL=1` (`lazy_opt_in`), non-alias
+    // sections take that reserved commit-on-map path directly so unmapped
+    // physical pages consume zero host commit.
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -1037,9 +1098,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    let lazy = !pool && lazy_opt_in;
+    let mut handle = if pool || lazy { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
+    let whole = !pool && !lazy && !handle.is_null();
+    if !whole && !pool && !lazy {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -1051,18 +1113,31 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-        return 0;
+        return false;
     }
     tracing::debug!(
         n,
+        lazy,
+        whole,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages: allocated"
     );
     // Every page of a section committed whole is committed.
-    let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    let committed = (0..n.div_ceil(64))
+        .map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 }))
+        .collect();
+    let initial_committed = if whole { size } else { 0 };
+    if initial_committed > 0 {
+        PHYSICAL_COMMITTED_BYTES.fetch_add(initial_committed, Ordering::Relaxed);
+    }
+    let section = Arc::new(Section(
+        handle,
+        committed,
+        size,
+        Mutex::default(),
+        pool,
+        AtomicUsize::new(initial_committed),
+    ));
     PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
     let mut physical = physical();
     let first = physical.next_page;
@@ -1073,7 +1148,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(number) };
     }
-    1
+    true
 }
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
@@ -1605,8 +1680,16 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        let mut newly_committed = 0usize;
         for i in pages {
-            committed[i / 64].fetch_or(1 << (i % 64), Release);
+            let bit = 1u64 << (i % 64);
+            if committed[i / 64].fetch_or(bit, Release) & bit == 0 {
+                newly_committed += PAGE;
+            }
+        }
+        if newly_committed > 0 {
+            slice.section.5.fetch_add(newly_committed, Ordering::Relaxed);
+            PHYSICAL_COMMITTED_BYTES.fetch_add(newly_committed, Ordering::Relaxed);
         }
         return true;
     }
@@ -1836,6 +1919,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 
 pub(crate) fn module() -> HleModule {
     larp_gpu::regions::mapped_pages_from(mapped_pages);
+    larp_gpu::set_title_memory_stats(title_memory_stats);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],
@@ -2252,4 +2336,62 @@ mod tests {
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
     }
+
+    #[test]
+    fn lazy_physical_flag_defaults_off_and_accepts_truthy_values() {
+        for off in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("no"), Some("maybe")] {
+            assert!(!parse_lazy_physical(off), "{off:?}");
+        }
+        for on in [Some("1"), Some(" 1 "), Some("true"), Some("TRUE"), Some("yes"), Some("On")] {
+            assert!(parse_lazy_physical(on), "{on:?}");
+        }
+    }
+
+    /// With `LARP_XMEM_LAZY_PHYSICAL=1` (`lazy_opt_in = true`), non-alias
+    /// physical sections reserve without upfront commit and commit 64 KiB
+    /// pages on demand as they are mapped.
+    #[test]
+    fn lazy_physical_pages_commit_only_when_mapped() {
+        verify_lazy_physical_pages_commit_only_when_mapped();
+    }
+}
+
+/// Runs the lazy physical-page commit-on-map invariant check so test runs
+/// filtered to `dstorage` can also exercise the Win32 `SEC_RESERVE` path.
+#[cfg(test)]
+pub(crate) fn verify_lazy_physical_pages_commit_only_when_mapped() {
+    let mut pages = [0usize; 2];
+    assert!(allocate_physical_pages(0, 2, true, pages.as_mut_ptr()));
+    let section = {
+        let p = physical();
+        Arc::clone(&p.pages[&pages[0]].section)
+    };
+    // Neither page is committed until mapped.
+    assert_eq!(section.5.load(Ordering::Relaxed), 0);
+
+    let placeholder = XMemVirtualAlloc(
+        std::ptr::null_mut(),
+        2 * PAGE,
+        MEM_RESERVE | PAGES_64K,
+        0,
+        PAGE_READWRITE,
+    );
+    assert!(!placeholder.is_null());
+
+    // Map only the first page: exactly one 64 KiB page commits and is writable.
+    let mapped = XMemMapPhysicalPages(placeholder, 1, pages.as_ptr());
+    assert_eq!(mapped, placeholder);
+    assert_eq!(section.5.load(Ordering::Relaxed), PAGE);
+    // SAFETY: `placeholder` has one committed read-write 64 KiB page mapped.
+    unsafe {
+        mapped.cast::<u32>().write_volatile(0xCAFE_BABE);
+        assert_eq!(mapped.cast::<u32>().read_volatile(), 0xCAFE_BABE);
+    }
+
+    // Unmap and free both pages, then release the placeholder.
+    assert_eq!(XMemMapPhysicalPages(placeholder, 1, std::ptr::null()), placeholder);
+    assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    drop(section);
+    // SAFETY: releases our placeholder reservation.
+    assert_ne!(unsafe { VirtualFree(placeholder, 0, MEM_RELEASE) }, 0);
 }
