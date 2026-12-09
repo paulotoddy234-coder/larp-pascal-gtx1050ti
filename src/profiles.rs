@@ -676,7 +676,7 @@ pub struct LaunchOptions {
 impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
-            sky_light: false,
+            sky_light: true,
             vram_economy: true,
             ssd_read_cache: false,
             ssd_read_cache_gb: preset_rules::CACHE_READ_FALLBACK_GB,
@@ -1123,22 +1123,24 @@ pub fn build_tailored_preset(
         reason_en: cache_reason_en,
     });
 
-    // 8. Ambient light in shadows (`constant:0.6` by default; sky-light offered only on non-weak GPUs).
-    let sky_light_offered = !weak_gpu;
+    // 8. Ambient light in shadows: sky light by default on every GPU. Tested on a GTX 1050 Ti
+    // (ceu3, 2026-12-10): same FPS as `constant:0.6`, and the ground in shade is no longer black.
+    let sky_light_offered = true;
+    let _ = weak_gpu;
     explanations.push(PresetExplanation {
         setting_pt: "Luz na sombra".to_string(),
         setting_en: "Shadow ambient light".to_string(),
-        value_pt: "Constante 0.6 (padrão)".to_string(),
-        value_en: "Constant 0.6 (default)".to_string(),
+        value_pt: "Luz do céu (padrão)".to_string(),
+        value_en: "Sky light (default)".to_string(),
         reason_pt: if sky_light_offered {
-            "mais estável; 'Luz do céu' disponível se quiser melhorar o visual".to_string()
+            "o chão na sombra aparece com cor e textura; na GTX 1050 Ti custou o mesmo fps que a luz fixa".to_string()
         } else {
-            "mais leve para GPUs de entrada ('Luz do céu' ocultada para proteger os FPS)".to_string()
+            String::new()
         },
         reason_en: if sky_light_offered {
-            "fastest default; optional 'Sky light' is available on your GPU".to_string()
+            "the ground in shade keeps its colour and texture; on a GTX 1050 Ti it cost the same FPS as the flat light".to_string()
         } else {
-            "lightest option for entry-level GPUs ('Sky light' not offered to protect FPS)".to_string()
+            String::new()
         },
     });
 
@@ -1207,7 +1209,7 @@ pub fn build_tailored_preset(
         vram_economy,
         low_ram_mode,
         ssd_read_cache_gb,
-        sky_light: false,
+        sky_light: true,
         sky_light_offered,
         perf_overlay: true,
     };
@@ -1240,7 +1242,7 @@ pub fn default_options_for(
     let needs_read_cache = matches!(game_disk, DiskKind::Hdd);
 
     LaunchOptions {
-        sky_light: false,
+        sky_light: true,
         vram_economy: low_vram,
         ssd_read_cache: needs_read_cache,
         ssd_read_cache_gb: preset_rules::CACHE_READ_FALLBACK_GB,
@@ -1591,8 +1593,8 @@ mod tests {
         assert!(rec.preset.vram_economy);
         assert!(rec.preset.low_ram_mode);
         assert_eq!(rec.preset.ssd_read_cache_gb, 8);
-        assert!(!rec.preset.sky_light);
-        assert!(!rec.preset.sky_light_offered);
+        assert!(rec.preset.sky_light); // sky light is the default since ceu3 (2026-12-10)
+        assert!(rec.preset.sky_light_offered);
         // 4-core CPU produces a bottleneck warning.
         assert!(rec.warnings.iter().any(|w| w.severity == WarningSeverity::Warning));
 
@@ -1606,7 +1608,8 @@ mod tests {
         assert_eq!(env.get("LARP_READ_CACHE_GB").map(String::as_str), Some("8"));
         assert_eq!(env.get("LARP_SKIP_SHADOW_MESH").map(String::as_str), Some("far"));
         assert_eq!(env.get("LARP_TITLE_MEMORY").map(String::as_str), Some("title"));
-        assert_eq!(env.get("LARP_AMBIENT").map(String::as_str), Some("constant:0.6"));
+        assert_eq!(env.get("LARP_AMBIENT"), None);
+        assert_eq!(env.get("LARP_AMBIENT_SKY").map(String::as_str), Some("1.0"));
 
         // Preferring lower latency caps 4x down to 2x.
         let low_lat = build_tailored_preset(&hw, None, None, None, true);
@@ -1641,7 +1644,7 @@ mod tests {
         assert!(rec.preset.vram_economy);
         assert!(!rec.preset.low_ram_mode);
         assert_eq!(rec.preset.ssd_read_cache_gb, 0);
-        assert!(!rec.preset.sky_light);
+        assert!(rec.preset.sky_light);
         assert!(rec.preset.sky_light_offered);
         assert!(rec.warnings.is_empty());
 
@@ -1688,7 +1691,7 @@ mod tests {
         assert!(rec.preset.low_ram_mode);
         // 10 GB free - 6 GB reserve = 4 GB cache.
         assert_eq!(rec.preset.ssd_read_cache_gb, 4);
-        assert!(!rec.preset.sky_light_offered);
+        assert!(rec.preset.sky_light_offered);
         // 2-core CPU produces a severe error warning, plus AMD experimental warning.
         assert!(rec.warnings.iter().any(|w| w.severity == WarningSeverity::Error));
 
