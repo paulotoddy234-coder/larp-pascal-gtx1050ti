@@ -10579,18 +10579,18 @@ impl Host {
     }
 
     fn send_tile_mappings(
-        _unmaps: bool,
+        unmaps: bool,
         wait_for_copies: impl FnOnce(),
         order_graphics_send: impl FnOnce(),
-        _mark_graphics_send: impl FnOnce(),
+        mark_graphics_send: impl FnOnce(),
         send: impl FnOnce(),
     ) {
-        // D3D12 UpdateTileMappings is a resource-level GPU write on the entire
-        // reserved ID3D12Resource, so BOTH maps and unmaps must wait for any
-        // in-flight copy-queue or compute-queue writes to finish first (fixes
-        // D3D12 debug layer error 1047 on `pieces ... large`; no-mesh v0.2.3).
-        wait_for_copies();
-        order_graphics_send();
+        if unmaps {
+            wait_for_copies();
+            order_graphics_send();
+        } else {
+            mark_graphics_send();
+        }
         send();
     }
 
@@ -19275,7 +19275,7 @@ mod lazy_touch_and_submit_tests {
         );
         assert_eq!(
             operations(false),
-            ["wait for copies", "order graphics after compute", "update tile mappings"]
+            ["mark graphics send", "update tile mappings"]
         );
     }
 
