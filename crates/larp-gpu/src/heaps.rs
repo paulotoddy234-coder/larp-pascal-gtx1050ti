@@ -60,19 +60,31 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
-/// Minimum `Kind::Card` heap size selectable via `LARP_CARD_HEAP_MB` (fits a
-/// 4 MiB `crate::sparse` geometry chunk).
-const CARD_HEAP_MIN_MB: u64 = 4;
+/// Minimum heap size selectable via `LARP_CARD_HEAP_MB` / `LARP_PC_HEAP_MB`
+/// (fits a 4 MiB `crate::sparse` geometry chunk).
+const HEAP_MIN_MB: u64 = 4;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
-/// Parses `LARP_CARD_HEAP_MB` (`4..=128` MiB). Unset or invalid keeps [`HEAP`]
-/// so default behavior is unchanged; smaller values reduce VRAM tail and spare
-/// heap overhead on low-VRAM cards.
-pub(crate) fn parse_card_heap_bytes(raw: Option<&str>) -> u64 {
+/// Parses a heap block size override (`4..=128` MiB). Unset or invalid keeps
+/// [`HEAP`] so default behavior is unchanged.
+fn parse_heap_bytes(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|&mb| (CARD_HEAP_MIN_MB..=(HEAP >> 20)).contains(&mb))
+        .filter(|&mb| (HEAP_MIN_MB..=(HEAP >> 20)).contains(&mb))
         .map_or(HEAP, |mb| mb << 20)
+}
+
+/// Parses `LARP_CARD_HEAP_MB` (`4..=128` MiB). Smaller values reduce VRAM tail
+/// and spare heap overhead on low-VRAM cards.
+pub(crate) fn parse_card_heap_bytes(raw: Option<&str>) -> u64 {
+    parse_heap_bytes(raw)
+}
+
+/// Parses `LARP_PC_HEAP_MB` (`4..=128` MiB). Smaller values reduce host PC RAM
+/// commit from empty spare heaps and partially-filled Upload/ReadBack/Shared
+/// heaps on low-RAM machines.
+pub(crate) fn parse_pc_heap_bytes(raw: Option<&str>) -> u64 {
+    parse_heap_bytes(raw)
 }
 
 /// Active heap block size for [`Kind::Card`] heaps (`HEAP` by default, or
@@ -91,8 +103,24 @@ fn card_heap_bytes() -> u64 {
     })
 }
 
+/// Active heap block size for PC-side [`Kind::Upload`], [`Kind::ReadBack`], and
+/// [`Kind::Shared`] heaps (`HEAP` by default, or lowered via `LARP_PC_HEAP_MB`).
+fn pc_heap_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let bytes = parse_pc_heap_bytes(std::env::var("LARP_PC_HEAP_MB").ok().as_deref());
+        if bytes != HEAP {
+            tracing::info!(
+                pc_heap_mb = bytes >> 20,
+                "heaps: PC heap block size set via LARP_PC_HEAP_MB"
+            );
+        }
+        bytes
+    })
+}
+
 fn heap_bytes(kind: Kind) -> u64 {
-    if kind == Kind::Card { card_heap_bytes() } else { HEAP }
+    if kind == Kind::Card { card_heap_bytes() } else { pc_heap_bytes() }
 }
 
 pub(crate) fn most_bytes_for(heap_size: u64) -> u64 {
@@ -529,5 +557,18 @@ mod tests {
         assert_eq!(most_bytes_for(16 << 20), 16 << 20);
         assert_eq!(most_bytes_for(64 << 20), MOST);
         assert_eq!(most_bytes_for(HEAP), MOST);
+    }
+
+    #[test]
+    fn pc_heap_mb_parser_keeps_default_and_accepts_valid_range() {
+        assert_eq!(parse_pc_heap_bytes(None), HEAP);
+        assert_eq!(parse_pc_heap_bytes(Some("")), HEAP);
+        assert_eq!(parse_pc_heap_bytes(Some("0")), HEAP);
+        assert_eq!(parse_pc_heap_bytes(Some("3")), HEAP);
+        assert_eq!(parse_pc_heap_bytes(Some("129")), HEAP);
+        assert_eq!(parse_pc_heap_bytes(Some("4")), 4 << 20);
+        assert_eq!(parse_pc_heap_bytes(Some("16")), 16 << 20);
+        assert_eq!(parse_pc_heap_bytes(Some(" 32 ")), 32 << 20);
+        assert_eq!(parse_pc_heap_bytes(Some("128")), HEAP);
     }
 }

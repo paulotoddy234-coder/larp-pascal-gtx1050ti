@@ -138,8 +138,49 @@ const CHUNK: u64 = 4 << 20;
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
+/// Minimum upload buffer size selectable via `LARP_PIECES_UPLOAD_MB`.
+const UPLOAD_MIN_MB: u64 = 4;
 /// The most upload bytes that wait for a submission before a making waits.
 const MOST: u64 = 256 << 20;
+
+/// Parses `LARP_PIECES_UPLOAD_MB` (`4..=32` MiB). Unset or invalid keeps
+/// [`UPLOAD`] so default behavior is unchanged.
+pub(crate) fn parse_upload_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| (UPLOAD_MIN_MB..=(UPLOAD >> 20)).contains(&mb))
+        .map_or(UPLOAD, |mb| mb << 20)
+}
+
+/// Returns `(upload_chunk, own_upload_threshold, max_queued_bytes)` for an
+/// upload chunk size. At the default [`UPLOAD`] this is identical to the
+/// compile-time constants; when lowered via `LARP_PIECES_UPLOAD_MB`, the
+/// own-upload threshold and in-flight upload cap scale down to limit RAM peaks
+/// on 8 GB hosts.
+pub(crate) fn upload_limits_for(upload_bytes: u64) -> (u64, u64, u64) {
+    if upload_bytes == UPLOAD {
+        return (UPLOAD, OWN_UPLOAD, MOST);
+    }
+    let own = OWN_UPLOAD.min(upload_bytes / 2);
+    let most = MOST.min(upload_bytes.saturating_mul(4)).max(32 << 20);
+    (upload_bytes, own, most)
+}
+
+fn upload_limits() -> (u64, u64, u64) {
+    static LIMITS: std::sync::OnceLock<(u64, u64, u64)> = std::sync::OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let bytes = parse_upload_bytes(std::env::var("LARP_PIECES_UPLOAD_MB").ok().as_deref());
+        let limits = upload_limits_for(bytes);
+        if bytes != UPLOAD {
+            tracing::info!(
+                upload_mb = limits.0 >> 20,
+                own_mb = limits.1 >> 20,
+                max_queued_mb = limits.2 >> 20,
+                "pieces: upload buffer and queue limits set via LARP_PIECES_UPLOAD_MB"
+            );
+        }
+        limits
+    })
+}
 /// The arena's bytes one entry of the index by system copy stands for.
 const REACH: usize = 1 << 16;
 
@@ -543,14 +584,15 @@ impl State {
     /// used any more (the made buffer, or the one it replaced) is handed
     /// back, to be let go after the lock.
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
-        if len > OWN_UPLOAD {
+        let (upload_bytes, own_upload, _) = upload_limits();
+        if len > own_upload {
             return match made {
                 Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
                 _ => Err(Want::Own(len)),
             };
         }
         let len16 = len.next_multiple_of(16);
-        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > UPLOAD) {
+        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > upload_bytes) {
             match made {
                 Some(Made::Upload(a)) => self.upload.replace(a).map(Made::Upload),
                 _ => return Err(Want::Upload),
@@ -561,7 +603,7 @@ impl State {
         let a = self.upload.as_mut().ok_or(Want::Upload)?;
         let at = a.used;
         a.used += len16;
-        // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
+        // SAFETY: inside the upload buffer's mapping (`upload_bytes` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }
@@ -593,7 +635,8 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Upload => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
+            let (upload_bytes, _, _) = upload_limits();
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, upload_bytes)?;
             crate::host::name(&buffer, || "the pieces' upload memory".into());
             Made::Upload(Upload { buffer, data, used: 0 })
         }
@@ -829,8 +872,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
 /// Waits, if upload bytes over the bound wait for a submission, until one
 /// took them (at most a second, counted); then counts `len` with them.
 fn wait_for_room(len: u64) {
+    let (_, _, most) = upload_limits();
     let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
+    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > most);
     if busy(&g) {
         add(WAITS, 1);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);

@@ -1053,6 +1053,11 @@ static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes of the streamed-memory arena currently committed.
+pub(crate) fn committed_bytes() -> u64 {
+    COMMITTED.load(Relaxed)
+}
+
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }

@@ -144,6 +144,11 @@ pub fn freeing(allocator: usize, at: usize) {
     }
 }
 
+/// Bytes of the write-combined heap currently committed for live allocations.
+pub(crate) fn committed_bytes() -> u64 {
+    COUNTS[0].load(Relaxed)
+}
+
 /// Bytes of the heap committed for live allocations now and at most (a
 /// page two allocations share counted for each), pages the handler
 /// committed for an access outside a live allocation, and commits the host

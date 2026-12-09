@@ -59,6 +59,31 @@ const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
+/// Minimum decoded-result writer queue selectable via `LARP_DSTORAGE_QUEUE_MB`.
+const QUEUE_MIN_MB: u64 = 4;
+
+/// Parses `LARP_DSTORAGE_QUEUE_MB` (`4..=256` MiB). Unset or invalid keeps
+/// [`QUEUE_BYTES`] so default behavior is unchanged; smaller values bound RAM
+/// bursts while DirectStorage writes decoded results to the disk cache.
+fn parse_queue_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| (QUEUE_MIN_MB..=(QUEUE_BYTES >> 20)).contains(&mb))
+        .map_or(QUEUE_BYTES, |mb| mb << 20)
+}
+
+fn queue_bytes() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let bytes = parse_queue_bytes(std::env::var("LARP_DSTORAGE_QUEUE_MB").ok().as_deref());
+        if bytes != QUEUE_BYTES {
+            tracing::info!(
+                queue_mb = bytes >> 20,
+                "dstorage store: writer queue cap set via LARP_DSTORAGE_QUEUE_MB"
+            );
+        }
+        bytes
+    })
+}
 const DEFAULT_CAP_GB: u64 = 256;
 /// Largest thread-local read/write scratch buffer retained between requests.
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
@@ -734,7 +759,7 @@ impl Wanted<'_> {
             return None;
         }
         let n = bytes.len() as u64;
-        if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
+        if PENDING.fetch_add(n, Relaxed) + n > queue_bytes() {
             PENDING.fetch_sub(n, Relaxed);
             DROPPED.fetch_add(1, Relaxed);
             return None;
@@ -1246,5 +1271,28 @@ mod tests {
         );
         run_write_bench("4K", 1000, 4 << 10);
         run_write_bench("64K", 500, 64 << 10);
+    }
+
+    #[test]
+    fn queue_mb_parser_keeps_default_and_accepts_valid_range() {
+        assert_eq!(parse_queue_bytes(None), QUEUE_BYTES);
+        assert_eq!(parse_queue_bytes(Some("")), QUEUE_BYTES);
+        assert_eq!(parse_queue_bytes(Some("0")), QUEUE_BYTES);
+        assert_eq!(parse_queue_bytes(Some("3")), QUEUE_BYTES);
+        assert_eq!(parse_queue_bytes(Some("257")), QUEUE_BYTES);
+        assert_eq!(parse_queue_bytes(Some("4")), 4 << 20);
+        assert_eq!(parse_queue_bytes(Some(" 32 ")), 32 << 20);
+        assert_eq!(parse_queue_bytes(Some("256")), QUEUE_BYTES);
+    }
+
+    #[test]
+    fn xmem_lazy_physical_flag_and_commit_on_map_work() {
+        for off in [None, Some(""), Some("0"), Some("false"), Some("off")] {
+            assert!(!crate::modules::xmem::parse_lazy_physical(off), "{off:?}");
+        }
+        for on in [Some("1"), Some("true"), Some("yes"), Some("on")] {
+            assert!(crate::modules::xmem::parse_lazy_physical(on), "{on:?}");
+        }
+        crate::modules::xmem::verify_lazy_physical_pages_commit_only_when_mapped();
     }
 }
