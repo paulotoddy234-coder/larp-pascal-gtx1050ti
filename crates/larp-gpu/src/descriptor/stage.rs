@@ -466,8 +466,10 @@ impl Drop for Ended {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
-            for &slot in &slots {
-                heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
+            for f in &framed {
+                super::host::null_for(&f.view, cpu(heap, f.slot));
+                super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
+                heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
@@ -799,6 +801,19 @@ pub(crate) struct Kept {
     texture: Option<super::host::TextureUse>,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(resource) = &self.staged.resource
+            && let Some(heap) = heap()
+        {
+            // Staged::drop publishes the slot to other threads and retires the resource.
+            // Replace the descriptor while we still own both.
+            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
+            super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
+        }
+    }
 }
 
 /// The kept views of table entries, by the entry's index, in pages made at
@@ -2735,6 +2750,69 @@ mod tests {
         let ready = order.ready();
         assert_eq!(ready.len(), 40);
         assert!(ready.len() >= REAPED_FROM);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "requires D3D12; real shader-visible heap, no title"]
+    fn retired_slots_clear_the_descriptor_after_the_last_list() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let _heap = crate::descriptor::test_view_heap();
+        let _host_heap = _heap.host().expect("host view heap");
+        let heap = heap().expect("staging region");
+        let host = crate::host::host().expect("host device");
+        let slot = with_mine(|m| m.slot(heap)).expect("staging slot");
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed buffer creation for testing descriptor retirement.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut resource,
+                )
+                .expect("test buffer");
+        }
+        let resource = resource.expect("test buffer");
+        let at = cpu(heap, slot);
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { NumElements: 64, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() },
+            },
+        };
+        // SAFETY: `at` is a staging slot of our heap and `resource` is a valid buffer.
+        unsafe { host.device.CreateShaderResourceView(Some(&resource), Some(&srv), at) };
+        crate::shows::wrote(at, Some(&resource), "test");
+        assert!(crate::shows::shown_object(at.ptr).is_some());
+
+        let mut kept = Arc::try_unwrap(fake_kept(1, None)).ok().expect("unique fake_kept");
+        kept.staged = Staged { slot, index: heap.base + slot, resource: Some(resource), why: 0 };
+        kept.view = View::Shader(0, Some([0, 1, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let kept = Arc::new(kept);
+
+        let mut live = Live::default();
+        live.begin();
+        retire(Ended::Kept(kept));
+        assert!(crate::shows::shown_object(at.ptr).is_some(), "descriptor must remain until the live list ends");
+        live.end();
+        assert!(crate::shows::shown_object(at.ptr).is_none(), "retired descriptor must be cleared after the last list");
     }
 
     #[test]

@@ -53,6 +53,9 @@ const ZERO_BUDGET: u64 = 1 << 30;
 /// The answers a remembered region gives before it is forgotten, so that a
 /// region freed or protected meanwhile does not stay writable for long.
 const REGION_USES: u32 = 4096;
+/// The answers a remembered next-page check gives before it is forgotten, so
+/// that an unmapped or reprotected page does not stay readable for long.
+const ANSWER_USES: u32 = 4096;
 /// The lengths a `clwb` with a memory operand can have.
 const CLWB_LEN: std::ops::RangeInclusive<u64> = 4..=15;
 /// The bytes left in the faulting instruction's page from which the caller
@@ -434,31 +437,39 @@ impl Regions {
 }
 
 /// Answers Windows gave a thread about the page after an instruction's: the
-/// instruction's address, and whether that page is readable.
+/// instruction's address, whether that page is readable, and answers left
+/// (0: the slot is empty).
 #[derive(Debug, Clone, Copy)]
 struct Answers {
-    slots: [Option<(u64, bool)>; 4],
+    slots: [(u64, bool, u32); 4],
     next: usize,
 }
 
 impl Answers {
     const EMPTY: Answers = Answers {
-        slots: [None; 4],
+        slots: [(0, false, 0); 4],
         next: 0,
     };
 
-    fn get(&self, at: u64) -> Option<bool> {
-        self.slots
-            .iter()
-            .flatten()
-            .find(|(a, _)| *a == at)
-            .map(|(_, readable)| *readable)
+    /// Whether the page after `at`'s is readable, if remembered; each answer
+    /// is one of the entry's [`ANSWER_USES`].
+    fn get(&mut self, at: u64) -> Option<bool> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|(a, _, uses)| *uses > 0 && *a == at)?;
+        slot.2 -= 1;
+        Some(slot.1)
     }
 
     fn put(&mut self, at: u64, readable: bool) {
-        let i = self.next % self.slots.len();
+        let i = self
+            .slots
+            .iter()
+            .position(|s| s.2 == 0)
+            .unwrap_or(self.next % self.slots.len());
         if let Some(slot) = self.slots.get_mut(i) {
-            *slot = Some((at, readable));
+            *slot = (at, readable, ANSWER_USES);
         }
         self.next = (i + 1) % self.slots.len();
     }
@@ -749,7 +760,12 @@ fn writable_end(at: u64) -> Option<u64> {
 /// address and thread.
 #[cfg(windows)]
 fn next_page_readable(rip: u64) -> bool {
-    if let Ok(Some(readable)) = ANSWERS.try_with(|a| a.get().get(rip)) {
+    if let Ok(Some(readable)) = ANSWERS.try_with(|a| {
+        let mut answers = a.get();
+        let readable = answers.get(rip);
+        a.set(answers);
+        readable
+    }) {
         return readable;
     }
     let page = (rip & !(PAGE - 1)).wrapping_add(PAGE);
@@ -818,4 +834,23 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     };
     REPLACING.store(false, std::sync::atomic::Ordering::Release);
     replaced
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_is_forgotten_after_its_uses() {
+        let mut answers = Answers::EMPTY;
+        answers.put(0x1000, true);
+        for _ in 0..ANSWER_USES {
+            assert_eq!(answers.get(0x1000), Some(true));
+        }
+        assert_eq!(answers.get(0x1000), None);
+
+        // Once forgotten, a fresh answer for the same address is remembered again.
+        answers.put(0x1000, false);
+        assert_eq!(answers.get(0x1000), Some(false));
+    }
 }
