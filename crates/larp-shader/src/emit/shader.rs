@@ -365,10 +365,14 @@ pub(crate) struct Shader {
     pub entry: usize,
     /// The emulated mesh shader's raw UAV handle (`u0` in [`MESH_EMU_SPACE`]).
     pub emu_uav: Option<V>,
+    /// The emulated mesh shader's index raw UAV handle (`u1` in [`MESH_EMU_SPACE`]).
+    pub emu_idx_uav: Option<V>,
     /// The emulated mesh shader's raw SRV handle (`t0` in [`MESH_EMU_SPACE`]).
     pub emu_srv: Option<V>,
     /// The emulated mesh shader's root-constant CBV handle (`b0` in [`MESH_EMU_SPACE`]).
     pub emu_cbv: Option<V>,
+    /// Threads meet (LDS, barrier, wave or quad op) or non-emu UAV memory is written.
+    pub meets: bool,
 }
 
 impl Shader {
@@ -456,8 +460,10 @@ impl Shader {
             main,
             entry,
             emu_uav: None,
+            emu_idx_uav: None,
             emu_srv: None,
             emu_cbv: None,
+            meets: false,
         }
     }
 
@@ -495,6 +501,7 @@ impl Shader {
         let arr = self.m.array(self.lds_dwords, self.t.i32);
         let g = self.m.global("lds", arr, 3);
         self.lds = Some(g);
+        self.meets = true;
         g
     }
 
@@ -510,6 +517,15 @@ impl Shader {
     ) -> V {
         #[cfg(test)]
         record(|| name.to_owned());
+        let is_uav_write = name.contains("Store")
+            || name.starts_with("atomic")
+            || name.starts_with("bufferUpdateCounter");
+        let is_emu_uav = is_uav_write
+            && args.first().is_some_and(|&h| {
+                Some(h) == self.emu_uav || Some(h) == self.emu_idx_uav
+            });
+        self.meets |= ["wave", "quad", "barrier"].iter().any(|p| name.starts_with(p))
+            || (is_uav_write && !is_emu_uav);
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -614,12 +630,8 @@ impl Shader {
         h
     }
 
-    /// Raw UAV handle for emulated mesh output (`u0` in [`MESH_EMU_SPACE`]).
-    pub fn emu_uav_handle(&mut self) -> V {
-        if let Some(h) = self.emu_uav {
-            return h;
-        }
-        let r = self.m.i32(0);
+    fn emu_uav_at(&mut self, reg: u32) -> V {
+        let r = self.m.i32(reg);
         let bind = [r, r, self.m.i32(MESH_EMU_SPACE), self.m.i8(1)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
@@ -627,7 +639,26 @@ impl Shader {
         let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
         let h = self.annotate(block, h, 11 | 0x1000, 0);
         self.flags |= flags::RAW_BUFFERS;
+        h
+    }
+
+    /// Raw UAV handle for emulated mesh output (`u0` in [`MESH_EMU_SPACE`]).
+    pub fn emu_uav_handle(&mut self) -> V {
+        if let Some(h) = self.emu_uav {
+            return h;
+        }
+        let h = self.emu_uav_at(0);
         self.emu_uav = Some(h);
+        h
+    }
+
+    /// Raw UAV handle for emulated mesh index output (`u1` in [`MESH_EMU_SPACE`]).
+    pub fn emu_idx_uav_handle(&mut self) -> V {
+        if let Some(h) = self.emu_idx_uav {
+            return h;
+        }
+        let h = self.emu_uav_at(1);
+        self.emu_idx_uav = Some(h);
         h
     }
 
@@ -939,6 +970,7 @@ impl Shader {
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
             || self.emu_uav.is_some()
+            || self.emu_idx_uav.is_some()
             || self.emu_srv.is_some()
             || self.emu_cbv.is_some()
         {
@@ -1080,7 +1112,7 @@ impl Shader {
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() || self.emu_uav.is_some() {
+            if !self.root_uavs.is_empty() || self.emu_uav.is_some() || self.emu_idx_uav.is_some() {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
@@ -1114,28 +1146,30 @@ impl Shader {
                         dxil_kind: 11,
                     });
                 }
-                if self.emu_uav.is_some() {
-                    let id = list.len() as u32;
-                    let ops = vec![
-                        Some(i32c(&mut self, id)),
-                        Some(self.m.md_value(u)),
-                        Some(empty),
-                        Some(i32c(&mut self, MESH_EMU_SPACE)),
-                        Some(i32c(&mut self, 0)),
-                        Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
-                        Some(no),
-                        Some(no),
-                        Some(no),
-                        None,
-                    ];
-                    list.push(Some(self.m.md_node(ops)));
-                    bindings.push(Binding {
-                        kind: 7,
-                        space: MESH_EMU_SPACE,
-                        register: 0,
-                        dxil_kind: 11,
-                    });
+                for (present, reg) in [(self.emu_uav.is_some(), 0), (self.emu_idx_uav.is_some(), 1)] {
+                    if present {
+                        let id = list.len() as u32;
+                        let ops = vec![
+                            Some(i32c(&mut self, id)),
+                            Some(self.m.md_value(u)),
+                            Some(empty),
+                            Some(i32c(&mut self, MESH_EMU_SPACE)),
+                            Some(i32c(&mut self, reg)),
+                            Some(i32c(&mut self, 1)),
+                            Some(i32c(&mut self, 11)),
+                            Some(no),
+                            Some(no),
+                            Some(no),
+                            None,
+                        ];
+                        list.push(Some(self.m.md_node(ops)));
+                        bindings.push(Binding {
+                            kind: 7,
+                            space: MESH_EMU_SPACE,
+                            register: reg,
+                            dxil_kind: 11,
+                        });
+                    }
                 }
                 uavs = Some(self.m.md_node(list));
             }

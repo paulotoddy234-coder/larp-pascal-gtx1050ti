@@ -141,6 +141,12 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 static MESH_EMULATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static NO_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    static TEST_MESH_EMULATION: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_MESH_VS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether console mesh shaders (`HwStage::Ms`) are translated as compute +
 /// unpack vertex shader pairs instead of native `ms_6_6`.
 pub fn set_mesh_emulation(on: bool) {
@@ -149,6 +155,10 @@ pub fn set_mesh_emulation(on: bool) {
 
 /// See [`set_mesh_emulation`].
 pub fn mesh_emulation() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_EMULATION.get() {
+        return on;
+    }
     if MESH_EMULATION.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
@@ -156,6 +166,52 @@ pub fn mesh_emulation() -> bool {
     *ENV.get_or_init(|| {
         std::env::var_os("LARP_MESH_EMULATION").is_some_and(|v| v != "0" && !v.is_empty())
     })
+}
+
+fn parse_mesh_vs(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+    })
+}
+
+/// Whether emulated mesh shaders with no cross-thread meetings or memory writes
+/// run as a `vs_6_6` vertex shader paired with an index-only `cs_6_6` pass
+/// (`LARP_MESH_VS=1`/`true`/`on`, off by default).
+pub fn mesh_vs_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_VS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_mesh_vs(std::env::var("LARP_MESH_VS").ok().as_deref()))
+}
+
+#[cfg(test)]
+fn with_test_flag<T>(
+    cell: &'static std::thread::LocalKey<std::cell::Cell<Option<bool>>>,
+    on: bool,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore(&'static std::thread::LocalKey<std::cell::Cell<Option<bool>>>, Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _restore = Restore(cell, cell.replace(Some(on)));
+    f()
+}
+
+/// Overrides [`mesh_vs_enabled`] on the current thread for the duration of `f`.
+#[cfg(test)]
+pub fn with_mesh_vs<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    with_test_flag(&TEST_MESH_VS, on, f)
+}
+
+/// Overrides [`mesh_emulation`] on the current thread for the duration of `f`.
+#[cfg(test)]
+pub(crate) fn with_mesh_emulation<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    with_test_flag(&TEST_MESH_EMULATION, on, f)
 }
 
 /// Whether to avoid emitting DXIL `SV_Barycentrics` / `attributeAtVertex`
@@ -1333,6 +1389,9 @@ mod tests {
             reads_group_id: true,
             vertex_outputs: Vec::new(),
             prim_outputs: Vec::new(),
+            vs_mesh: false,
+            vs_dxil: Vec::new(),
+            vert_shift: 6,
         };
         assert_eq!(emu.index_bytes(), 128 * 4);
         assert_eq!(emu.vertex_offset_bytes(), 128 * 4);
@@ -1344,8 +1403,8 @@ mod tests {
 
     #[test]
     fn mesh_emu_round_trip_no_extra_bytes() {
-        // vertex_stride 必须是 vertex_dwords*4；prim_stride 同理。
-        // 一旦 translate 改了这些字段，slot output 的总 byte 数就会漂移。
+        // vertex_stride must be vertex_dwords*4; prim_stride likewise.
+        // Changing these fields drifts the total byte size of a slot output.
         let emu = MeshEmu {
             threads: 32,
             max_vertices: 32,
@@ -1355,6 +1414,9 @@ mod tests {
             reads_group_id: false,
             vertex_outputs: Vec::new(),
             prim_outputs: Vec::new(),
+            vs_mesh: false,
+            vs_dxil: Vec::new(),
+            vert_shift: 5,
         };
         let expected_group_bytes = emu.index_bytes()
             + emu.max_vertices * emu.vertex_stride_bytes()
@@ -1364,7 +1426,31 @@ mod tests {
             expected_group_bytes,
             "group_bytes should exactly sum the slot layout"
         );
-        // Packed 4-dword batches: group_bytes 必须是 4 的倍数（rawBufferStore 对齐要求）。
+        // Packed 4-dword batches: group_bytes must be a multiple of 4 (rawBufferStore alignment).
         assert_eq!(emu.group_bytes() % 4, 0);
+    }
+
+    #[test]
+    fn mesh_vs_switch_defaults_off_and_parses_truthy_values() {
+        assert!(!super::parse_mesh_vs(None));
+        assert!(!super::parse_mesh_vs(Some("")));
+        assert!(!super::parse_mesh_vs(Some("0")));
+        assert!(!super::parse_mesh_vs(Some("false")));
+        assert!(!super::parse_mesh_vs(Some("off")));
+        assert!(super::parse_mesh_vs(Some("1")));
+        assert!(super::parse_mesh_vs(Some(" 1 ")));
+        assert!(super::parse_mesh_vs(Some("true")));
+        assert!(super::parse_mesh_vs(Some("TRUE")));
+        assert!(super::parse_mesh_vs(Some("on")));
+        assert!(super::parse_mesh_vs(Some("On")));
+        assert!(!super::mesh_vs_enabled());
+        super::with_mesh_vs(true, || {
+            assert!(super::mesh_vs_enabled());
+            super::with_mesh_vs(false, || {
+                assert!(!super::mesh_vs_enabled());
+            });
+            assert!(super::mesh_vs_enabled());
+        });
+        assert!(!super::mesh_vs_enabled());
     }
 }

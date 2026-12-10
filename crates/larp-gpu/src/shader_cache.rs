@@ -74,7 +74,11 @@ fn build() -> &'static [u8; 32] {
         // for them then): known once the host is made, as it is now.
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
-            if larp_shader::emit::mesh_emulation() { 2 } else { 0 },
+            if larp_shader::emit::mesh_emulation() {
+                if larp_shader::emit::mesh_vs_enabled() { 3 } else { 2 }
+            } else {
+                0
+            },
             u8::from(larp_shader::emit::no_barycentrics()),
         ]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
@@ -333,7 +337,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
     match &s.mesh_emu {
         None => word(&mut out, 0),
         Some(m) => {
-            word(&mut out, 1);
+            word(&mut out, if m.vs_mesh { 2 } else { 1 });
             for v in [
                 m.threads,
                 m.max_vertices,
@@ -363,6 +367,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
                         word(&mut out, v);
                     }
                 }
+            }
+            if m.vs_mesh {
+                word(&mut out, u32::from(m.vert_shift));
+                word(&mut out, m.vs_dxil.len() as u32);
+                out.extend(&m.vs_dxil);
             }
         }
     }
@@ -453,7 +462,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     }
     let mesh_emu = match r.word()? {
         0 => None,
-        1 => {
+        tag @ (1 | 2) => {
             let threads = r.word()?;
             let max_vertices = r.word()?;
             let max_primitives = r.word()?;
@@ -491,6 +500,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             };
             let vertex_outputs = decode_outputs(&mut r)?;
             let prim_outputs = decode_outputs(&mut r)?;
+            let (vs_mesh, vert_shift, vs_dxil) = if tag == 2 {
+                (true, u8::try_from(r.word()?).ok()?, r.list()?)
+            } else {
+                (false, MeshEmu::vert_shift_for(max_vertices), Vec::new())
+            };
             Some(MeshEmu {
                 threads,
                 max_vertices,
@@ -500,6 +514,9 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
                 reads_group_id,
                 vertex_outputs,
                 prim_outputs,
+                vs_mesh,
+                vs_dxil,
+                vert_shift,
             })
         }
         _ => return None,
@@ -641,4 +658,73 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
     assert_eq!(run_pass(&base_rules), 0);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+}
+
+#[cfg(test)]
+#[test]
+fn mesh_emu_encode_decode_roundtrip() {
+    let base_shader = |mesh_emu: MeshEmu| HostShader {
+        stage: HwStage::Ms,
+        dxil: vec![0x44, 0x58, 0x42, 0x43, 1, 2, 3, 4],
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        mesh_emu: Some(mesh_emu),
+    };
+
+    let emu_unpack = MeshEmu {
+        threads: 128,
+        max_vertices: 64,
+        max_primitives: 96,
+        vertex_dwords: 4,
+        prim_dwords: 1,
+        reads_group_id: true,
+        vertex_outputs: vec![MeshOutput {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            dword_offset: 0,
+        }],
+        prim_outputs: Vec::new(),
+        vs_mesh: false,
+        vs_dxil: Vec::new(),
+        vert_shift: MeshEmu::vert_shift_for(64),
+    };
+    let s1 = base_shader(emu_unpack.clone());
+    let encoded1 = encode(&s1);
+    let decoded1 = decode(&encoded1).expect("decode tag 1");
+    assert_eq!(decoded1.mesh_emu.as_ref(), Some(&emu_unpack));
+
+    let emu_vs = MeshEmu {
+        threads: 128,
+        max_vertices: 192,
+        max_primitives: 128,
+        vertex_dwords: 8,
+        prim_dwords: 2,
+        reads_group_id: false,
+        vertex_outputs: emu_unpack.vertex_outputs.clone(),
+        prim_outputs: Vec::new(),
+        vs_mesh: true,
+        vs_dxil: vec![0x44, 0x58, 0x42, 0x43, 0xAA, 0xBB, 0xCC, 0xDD],
+        vert_shift: 9,
+    };
+    let s2 = base_shader(emu_vs.clone());
+    let encoded2 = encode(&s2);
+    let decoded2 = decode(&encoded2).expect("decode tag 2");
+    assert_eq!(decoded2.mesh_emu.as_ref(), Some(&emu_vs));
+    assert_ne!(encoded1, encoded2);
 }

@@ -561,6 +561,8 @@ pub(crate) struct EmulatedMeshPipeline {
     pub(crate) cs_stage: Stage,
     /// Root parameter index of `u0, space 3` (raw UAV output buffer) on `cs_root`.
     pub(crate) cs_uav_param: u32,
+    /// Root parameter index of `u1, space 3` (raw UAV index buffer at `VS_MESH_IDX_OFFSET`) on `cs_root`.
+    pub(crate) cs_idx_uav_param: Option<u32>,
     /// Root parameter index of `b0, space 3` (1 uint32 `base_group` constant) on `cs_root`.
     pub(crate) cs_base_param: Option<u32>,
     /// Root parameter index of `t0, space 3` (raw SRV `slot_map`) on `cs_root`.
@@ -868,6 +870,23 @@ impl HostPipeline {
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             });
+            let cs_idx_uav_param = if emu_meta.vs_mesh {
+                let p = cs_params.len() as u32;
+                cs_params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: 1,
+                            RegisterSpace: larp_shader::emit::MESH_EMU_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+                Some(p)
+            } else {
+                None
+            };
             let (cs_base_param, cs_map_param) = if emu_meta.reads_group_id {
                 let bp = cs_params.len() as u32;
                 cs_params.push(D3D12_ROOT_PARAMETER1 {
@@ -909,7 +928,7 @@ impl HostPipeline {
             // program's position-only variant stores those alone, and the host compiler
             // drops the work of the attributes nothing reads. Same buffer layout and same
             // resources (a subset), so the roots above stand for it too.
-            let cs_dxil: &[u8] = if stages.len() == 1 {
+            let cs_dxil: &[u8] = if stages.len() == 1 && !emu_meta.vs_mesh {
                 ms_shader
                     .position_only_translated()
                     .map_or(ms_translated.host.dxil.as_slice(), |t| t.host.dxil.as_slice())
@@ -941,14 +960,19 @@ impl HostPipeline {
             };
             crate::host::name(&cs_pso, || format!("mesh-emu-cs {shaders:?}"));
 
-            // 2. Unpack vertex shader (`vs_6_6`) matched to the title's PS (if any).
+            // 2. Unpack vertex shader (`vs_6_6`) matched to the title's PS (if any),
+            //    or lowered mesh-VS bytecode when `vs_mesh` is active.
             let ps_translated = stages.get(1).and_then(|&(s, _, sq)| translation(s, sq));
             let ps_dxil = ps_translated.map(|t| t.host.dxil.as_slice());
-            let unpack_vs = match larp_shader::emit::unpack_vertex_shader(&emu_meta, ps_dxil) {
-                Ok(vs) => vs,
-                Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "mesh emulation: unpack vertex shader failed");
-                    return None;
+            let unpack_vs = if emu_meta.vs_mesh {
+                emu_meta.vs_dxil.clone()
+            } else {
+                match larp_shader::emit::unpack_vertex_shader(&emu_meta, ps_dxil) {
+                    Ok(vs) => vs,
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "mesh emulation: unpack vertex shader failed");
+                        return None;
+                    }
                 }
             };
 
@@ -1002,6 +1026,16 @@ impl HostPipeline {
             let mut gfx_ranges = Vec::new();
             let mut gfx_samplers = Vec::new();
             let mut gfx_bound = Vec::new();
+            if emu_meta.vs_mesh {
+                gfx_bound.push(push_stage(
+                    ms_shader,
+                    D3D12_SHADER_VISIBILITY_VERTEX,
+                    false,
+                    &mut gfx_params,
+                    &mut gfx_ranges,
+                    &mut gfx_samplers,
+                )?);
+            }
             for &(shader, visibility, sq) in stages.iter().skip(1) {
                 gfx_bound.push(push_stage(
                     shader,
@@ -1075,6 +1109,30 @@ impl HostPipeline {
                 }
             };
             crate::host::name(&gfx_pso, || format!("mesh-emu-gfx {shaders:?}"));
+            {
+                use std::sync::atomic::{AtomicUsize, Ordering};
+                static VS_MESH_PIPES: AtomicUsize = AtomicUsize::new(0);
+                static FALLBACK_PIPES: AtomicUsize = AtomicUsize::new(0);
+                if emu_meta.vs_mesh {
+                    let n = VS_MESH_PIPES.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n % 500 == 0 {
+                        tracing::info!(
+                            vs_mesh_pipelines = n,
+                            fallback_pipelines = FALLBACK_PIPES.load(Ordering::Relaxed),
+                            "mesh emulation: vs_mesh pipeline created"
+                        );
+                    }
+                } else {
+                    let fb = FALLBACK_PIPES.fetch_add(1, Ordering::Relaxed) + 1;
+                    if larp_shader::emit::mesh_vs_enabled() && (fb == 1 || fb % 500 == 0) {
+                        tracing::info!(
+                            vs_mesh_pipelines = VS_MESH_PIPES.load(Ordering::Relaxed),
+                            fallback_pipelines = fb,
+                            "mesh emulation: vs_mesh fallback pipeline created"
+                        );
+                    }
+                }
+            }
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -1096,6 +1154,7 @@ impl HostPipeline {
                     cs_root,
                     cs_stage,
                     cs_uav_param,
+                    cs_idx_uav_param,
                     cs_base_param,
                     cs_map_param,
                     gfx_srv_param,

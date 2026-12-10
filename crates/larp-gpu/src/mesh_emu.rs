@@ -84,6 +84,20 @@ pub(crate) const INDIRECT_DRAW_OFFSET: u64 = 16;
 /// Byte offset of `D3D12_DISPATCH_ARGUMENTS` for `COMPACT` inside `Slot::indirect`.
 pub(crate) const INDIRECT_COMPACT_DISPATCH_OFFSET: u64 = 32;
 
+/// Byte offset of `D3D12_DRAW_INDEXED_ARGUMENTS` inside `Slot::indirect`.
+pub(crate) const INDIRECT_DRAW_INDEXED_OFFSET: u64 = 48;
+
+/// Byte offset separating per-group IDs (`0..VS_MESH_IDX_OFFSET`) from packed
+/// vertex indices (`VS_MESH_IDX_OFFSET..output_bytes`) inside `Slot::output`
+/// when `vs_mesh` is active.
+pub(crate) const VS_MESH_IDX_OFFSET: u64 = (MAX_GROUP_CAP as u64) * 4;
+
+/// Combined read-only state for `Slot::output` when `vs_mesh` is active
+/// (SRV `group_ids` read in VS + R32_UINT index buffer read in IA).
+pub(crate) const OUTPUT_READ_STATE_VS_MESH: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_INDEX_BUFFER.0,
+);
+
 /// Byte offset of compacted `u32` vertex IDs inside `Slot::compact` (bytes `0..20`
 /// hold `D3D12_DRAW_INDEXED_ARGUMENTS`, byte `20` holds `total_prims`).
 pub(crate) const COMPACT_IB_OFFSET: u64 = 32;
@@ -159,15 +173,50 @@ impl Buffers {
     /// Maximum number of mesh threadgroups that fit into `slot.output` for a
     /// shader whose per-group slice is `group_bytes` bytes.
     pub(crate) fn group_cap(&self, group_bytes: u32) -> u32 {
-        let limit = *GROUP_CAP.get_or_init(|| {
-            std::env::var("LARP_MESH_EMU_GROUP_CAP")
-                .ok()
-                .and_then(|v| v.parse::<u32>().ok())
-                .filter(|&v| v > 0)
-                .unwrap_or(MAX_GROUP_CAP)
-                .min(MAX_GROUP_CAP)
-        });
-        bounded_group_cap(self.output_bytes, group_bytes, limit)
+        bounded_group_cap(self.output_bytes, group_bytes, group_cap_limit())
+    }
+
+    /// Maximum number of mesh threadgroups that fit into `slot.output` for `emu`,
+    /// accounting for the `VS_MESH_IDX_OFFSET` split when `emu.vs_mesh` is active.
+    pub(crate) fn group_cap_for(&self, emu: &larp_shader::emit::MeshEmu) -> u32 {
+        group_cap_for_bytes(self.output_bytes, emu, group_cap_limit())
+    }
+}
+
+pub(crate) fn output_read_state(vs_mesh: bool) -> D3D12_RESOURCE_STATES {
+    if vs_mesh {
+        OUTPUT_READ_STATE_VS_MESH
+    } else {
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+    }
+}
+
+pub(crate) fn vs_mesh_ibv(slot: &Slot, bufs: &Buffers) -> D3D12_INDEX_BUFFER_VIEW {
+    D3D12_INDEX_BUFFER_VIEW {
+        BufferLocation: slot.output_va + VS_MESH_IDX_OFFSET,
+        SizeInBytes: bufs.output_bytes.saturating_sub(VS_MESH_IDX_OFFSET) as u32,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+    }
+}
+
+fn group_cap_limit() -> u32 {
+    *GROUP_CAP.get_or_init(|| {
+        std::env::var("LARP_MESH_EMU_GROUP_CAP")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(MAX_GROUP_CAP)
+            .min(MAX_GROUP_CAP)
+    })
+}
+
+fn group_cap_for_bytes(output_bytes: u64, emu: &larp_shader::emit::MeshEmu, limit: u32) -> u32 {
+    if !emu.vs_mesh {
+        bounded_group_cap(output_bytes, emu.group_bytes(), limit)
+    } else {
+        let idx_bytes = emu.max_primitives.saturating_mul(12);
+        let avail = output_bytes.saturating_sub(VS_MESH_IDX_OFFSET);
+        bounded_group_cap(avail, idx_bytes, limit)
     }
 }
 
@@ -336,9 +385,11 @@ pub(crate) struct PendingMeshDraw {
     pub(crate) cs_pso: ID3D12PipelineState,
     pub(crate) cs_root: ID3D12RootSignature,
     pub(crate) cs_uav_param: u32,
+    pub(crate) cs_idx_uav_param: Option<u32>,
     pub(crate) cs_base_param: Option<u32>,
     pub(crate) cs_map_param: Option<u32>,
     pub(crate) cs_binding: ResolvedStage,
+    pub(crate) vs_mesh: bool,
     pub(crate) gfx_pso: ID3D12PipelineState,
     pub(crate) gfx_root: ID3D12RootSignature,
     pub(crate) gfx_srv_param: u32,
@@ -474,12 +525,14 @@ pub(crate) fn flush_batch(
     let use_compact = compact_enabled()
         && bufs.compact_bytes >= COMPACT_IB_OFFSET
         && items.iter().all(|item| {
-            let groups = if item.direct_groups == 0 {
-                item.cap
-            } else {
-                item.direct_groups
-            };
-            compact_fits(bufs.compact_bytes, groups, item.max_primitives)
+            !item.vs_mesh && {
+                let groups = if item.direct_groups == 0 {
+                    item.cap
+                } else {
+                    item.direct_groups
+                };
+                compact_fits(bufs.compact_bytes, groups, item.max_primitives)
+            }
         });
 
     // Card time by phase (`LARP_CARD_TIMES`): what the emulation costs apart
@@ -627,7 +680,7 @@ pub(crate) fn flush_batch(
     // Queue all batch slots' `output` (-> UAV) and emit ONE combined barrier before Phase 2.
     for item in items {
         let slot = bufs.slot(item.slot_index);
-        let out_before = list.mesh_emu_take_output(item.slot_index);
+        let out_before = list.mesh_emu_take_output(item.slot_index, item.vs_mesh);
         if out_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_pre_cs < RING * 2 {
             pre_cs_buf[n_pre_cs] = Some((
                 &slot.output,
@@ -675,6 +728,9 @@ pub(crate) fn flush_batch(
             }
             prev_cs = Some(item);
             l.SetComputeRootUnorderedAccessView(item.cs_uav_param, slot.output_va);
+            if let Some(idx_param) = item.cs_idx_uav_param {
+                l.SetComputeRootUnorderedAccessView(idx_param, slot.output_va + VS_MESH_IDX_OFFSET);
+            }
             if let Some(base_param) = item.cs_base_param {
                 l.SetComputeRoot32BitConstant(base_param, item.direct_base, 0);
             }
@@ -727,7 +783,7 @@ pub(crate) fn flush_batch(
             to_srv_buf[n_srv] = Some((
                 &slot.output,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                output_read_state(item.vs_mesh),
             ));
             n_srv += 1;
         }
@@ -848,7 +904,43 @@ pub(crate) fn flush_batch(
             if skip_draw() {
                 continue;
             }
-            if use_compact && let Some(compact) = slot.compact.as_ref() {
+            if item.vs_mesh {
+                let ibv = vs_mesh_ibv(slot, bufs);
+                l.IASetIndexBuffer(Some(&ibv));
+                if item.direct_groups != 0 {
+                    note_dred(list, || {
+                        format!(
+                            "mesh_emu draw vs_mesh direct slot={} out={:#x} groups={} indices={} {}",
+                            item.slot_index,
+                            slot.output_va,
+                            item.direct_groups,
+                            item.direct_groups * item.max_primitives * 3,
+                            item.dred_label.as_deref().unwrap_or("")
+                        )
+                    });
+                    l.DrawIndexedInstanced(item.direct_groups * item.max_primitives * 3, 1, 0, 0, 0);
+                } else {
+                    note_dred(list, || {
+                        format!(
+                            "mesh_emu draw vs_mesh indirect slot={} out={:#x} ind={:#x} cap={} max_prims={} {}",
+                            item.slot_index,
+                            slot.output_va,
+                            slot.indirect_va,
+                            item.cap,
+                            item.max_primitives,
+                            item.dred_label.as_deref().unwrap_or("")
+                        )
+                    });
+                    l.ExecuteIndirect(
+                        &bufs.draw_indexed_sig,
+                        1,
+                        &slot.indirect,
+                        INDIRECT_DRAW_INDEXED_OFFSET,
+                        None,
+                        0,
+                    );
+                }
+            } else if use_compact && let Some(compact) = slot.compact.as_ref() {
                 note_dred(list, || {
                     format!(
                         "mesh_emu draw compact slot={} out={:#x} comp={:#x} {}",
@@ -1087,8 +1179,11 @@ void main() {
     if (max_cmds == 1u && has_count_buf == 0u) {
         uint gx = args_buf.Load(args_offset + dispatch_arg_offset);
         uint emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
+        uint total_indices = emitted * max_primitives * 3;
         out_ind.Store3(0, uint3(emitted, 1, 1));
-        out_ind.Store4(16, uint4(emitted * max_primitives * 3, 1, 0, 0));
+        out_ind.Store4(16, uint4(total_indices, 1, 0, 0));
+        out_ind.Store4(48, uint4(total_indices, 1, 0, 0));
+        out_ind.Store(64, 0);
         return;
     }
     uint num_cmds = min(max_cmds, 4096u);
@@ -1108,8 +1203,11 @@ void main() {
             emitted++;
         }
     }
+    uint total_indices = emitted * max_primitives * 3;
     out_ind.Store3(0, uint3(emitted, 1, 1));
-    out_ind.Store4(16, uint4(emitted * max_primitives * 3, 1, 0, 0));
+    out_ind.Store4(16, uint4(total_indices, 1, 0, 0));
+    out_ind.Store4(48, uint4(total_indices, 1, 0, 0));
+    out_ind.Store(64, 0);
 }
 "#;
 
@@ -1132,8 +1230,11 @@ RWByteAddressBuffer out_ind : register(u0);
 void main() {
     uint gx = args_buf.Load(args_offset);
     uint emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
+    uint total_indices = emitted * max_primitives * 3;
     out_ind.Store3(0, uint3(emitted, 1, 1));
-    out_ind.Store4(16, uint4(emitted * max_primitives * 3, 1, 0, 0));
+    out_ind.Store4(16, uint4(total_indices, 1, 0, 0));
+    out_ind.Store4(48, uint4(total_indices, 1, 0, 0));
+    out_ind.Store(64, 0);
 }
 "#;
 
@@ -1266,7 +1367,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                 ok = false;
                 break;
             };
-            let Some(indirect) = h.uav_buffer_now(64) else {
+            let Some(indirect) = h.uav_buffer_now(128) else {
                 ok = false;
                 break;
             };
@@ -1886,6 +1987,37 @@ mod tests {
         assert_eq!(bounded_group_cap(u64::MAX, 1, u32::MAX), MAX_GROUP_CAP);
     }
 
+    #[test]
+    fn vs_mesh_group_cap_accounts_for_idx_split() {
+        assert_eq!(VS_MESH_IDX_OFFSET, 16384);
+        let mut emu = larp_shader::emit::MeshEmu {
+            threads: 128,
+            max_vertices: 64,
+            max_primitives: 128,
+            vertex_dwords: 4,
+            prim_dwords: 0,
+            reads_group_id: false,
+            vertex_outputs: Vec::new(),
+            prim_outputs: Vec::new(),
+            vs_mesh: true,
+            vs_dxil: Vec::new(),
+            vert_shift: 6,
+        };
+        // Exact split: 16384 bytes for group_ids + 10 * (128 * 12) bytes for indices = 31744 bytes -> cap = 10.
+        assert_eq!(group_cap_for_bytes(VS_MESH_IDX_OFFSET + 10 * 128 * 12, &emu, MAX_GROUP_CAP), 10);
+        // If output_bytes <= VS_MESH_IDX_OFFSET, 0 groups fit in the index region.
+        assert_eq!(group_cap_for_bytes(VS_MESH_IDX_OFFSET, &emu, MAX_GROUP_CAP), 0);
+        assert_eq!(group_cap_for_bytes(4096, &emu, MAX_GROUP_CAP), 0);
+        // Zero max_primitives returns 0 rather than dividing by zero.
+        emu.max_primitives = 0;
+        assert_eq!(group_cap_for_bytes(8 << 20, &emu, MAX_GROUP_CAP), 0);
+        // Standard 8 MiB slot with 128 prims/group: (8 MiB - 16384) / 1536 = 5450 -> clamped to MAX_GROUP_CAP (4096).
+        emu.max_primitives = 128;
+        assert_eq!(group_cap_for_bytes(8 << 20, &emu, MAX_GROUP_CAP), MAX_GROUP_CAP);
+        // Respects custom limit below MAX_GROUP_CAP.
+        assert_eq!(group_cap_for_bytes(8 << 20, &emu, 512), 512);
+    }
+
     /// End-to-end V100 GPU test with `LARP_D3D12_DEBUG=1`:
     /// 1. Allocates 32-slot mesh_emu ring + PREP_FAST / PREP / dummy_srv / command signatures.
     /// 2. Compiles `unpack_vertex_shader` + creates D3D12 Graphics PSO with `t0, space 3`.
@@ -1920,6 +2052,9 @@ mod tests {
                 dword_offset: 0,
             }],
             prim_outputs: vec![],
+            vs_mesh: false,
+            vs_dxil: Vec::new(),
+            vert_shift: 6,
         };
         let unpack_vs = larp_shader::emit::unpack_vertex_shader(&emu, None).expect("unpack_vs");
         let gfx_param = [D3D12_ROOT_PARAMETER {

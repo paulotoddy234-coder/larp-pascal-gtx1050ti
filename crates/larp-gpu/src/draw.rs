@@ -5752,6 +5752,30 @@ impl State {
         true
     }
 
+    fn resolve_gfx_bindings_for_batch(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        emu: &crate::pipeline::host::EmulatedMeshPipeline,
+        cs_binding: &crate::mesh_emu::ResolvedStage,
+    ) -> Option<crate::mesh_emu::GfxBindings> {
+        let mut gfx_bindings = crate::mesh_emu::GfxBindings::Zero;
+        let rest = if emu.info.vs_mesh {
+            debug_assert_eq!(emu.cs_stage.user_data, p.stages[0].user_data);
+            debug_assert_eq!(emu.cs_stage.root_cbvs, p.stages[0].root_cbvs);
+            debug_assert_eq!(emu.cs_stage.root_srvs, p.stages[0].root_srvs);
+            debug_assert_eq!(emu.cs_stage.root_uavs, p.stages[0].root_uavs);
+            gfx_bindings.push(cs_binding.clone());
+            &p.stages[1..]
+        } else {
+            &p.stages[..]
+        };
+        for stage in rest {
+            gfx_bindings.push(self.resolve_stage_for_batch(list, stage)?);
+        }
+        Some(gfx_bindings)
+    }
+
     /// Runs a direct `DispatchMesh(x, 1, 1)` through the 3-phase batched (or
     /// immediate fallback) compute + unpack-VS mesh emulation path.
     fn dispatch_mesh_emulated(&mut self, list: &HostList, p: &HostPipeline, total: u32) -> bool {
@@ -5765,7 +5789,7 @@ impl State {
             return true;
         }
         self.sync_mesh_emu_flush(list);
-        let cap = bufs.group_cap(emu.info.group_bytes());
+        let cap = bufs.group_cap_for(&emu.info);
         if cap == 0 {
             return false;
         }
@@ -5778,13 +5802,9 @@ impl State {
             let Some(cs_binding) = self.resolve_stage_for_batch(list, &emu.cs_stage) else {
                 return false;
             };
-            let mut gfx_bindings = crate::mesh_emu::GfxBindings::Zero;
-            for stage in &p.stages {
-                let Some(resolved) = self.resolve_stage_for_batch(list, stage) else {
-                    return false;
-                };
-                gfx_bindings.push(resolved);
-            }
+            let Some(gfx_bindings) = self.resolve_gfx_bindings_for_batch(list, p, emu, &cs_binding) else {
+                return false;
+            };
             self.targets_used(list);
             let kept_key = (list.id(), self.pipeline);
             if self.mesh_emu_kept != kept_key {
@@ -5809,9 +5829,11 @@ impl State {
                     cs_pso: emu.cs_pso.clone(),
                     cs_root: emu.cs_root.clone(),
                     cs_uav_param: emu.cs_uav_param,
+                    cs_idx_uav_param: emu.cs_idx_uav_param,
                     cs_base_param: emu.cs_base_param,
                     cs_map_param: emu.cs_map_param,
                     cs_binding,
+                    vs_mesh: emu.info.vs_mesh,
                     gfx_pso: p.pso.clone(),
                     gfx_root: p.root.clone(),
                     gfx_srv_param: emu.gfx_srv_param,
@@ -5836,9 +5858,11 @@ impl State {
                         cs_pso: emu.cs_pso.clone(),
                         cs_root: emu.cs_root.clone(),
                         cs_uav_param: emu.cs_uav_param,
+                        cs_idx_uav_param: emu.cs_idx_uav_param,
                         cs_base_param: emu.cs_base_param,
                         cs_map_param: emu.cs_map_param,
                         cs_binding: cs_binding.clone(),
+                        vs_mesh: emu.info.vs_mesh,
                         gfx_pso: p.pso.clone(),
                         gfx_root: p.root.clone(),
                         gfx_srv_param: emu.gfx_srv_param,
@@ -5865,6 +5889,7 @@ impl State {
         list.flush_mesh_emu();
         self.sync_mesh_emu_flush(list);
         let l = &list.list;
+        let out_read_state = crate::mesh_emu::output_read_state(emu.info.vs_mesh);
         let mut base = 0u32;
         while base < total {
             let count = (total - base).min(cap);
@@ -5880,7 +5905,7 @@ impl State {
             ) {
                 return false;
             }
-            let out_before = list.mesh_emu_take_output(slot.index);
+            let out_before = list.mesh_emu_take_output(slot.index, emu.info.vs_mesh);
             crate::mesh_emu::transition(
                 l,
                 &slot.output,
@@ -5890,6 +5915,12 @@ impl State {
             // SAFETY: an open list with `emu.cs_root` bound and live buffers.
             unsafe {
                 l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+                if let Some(idx_param) = emu.cs_idx_uav_param {
+                    l.SetComputeRootUnorderedAccessView(
+                        idx_param,
+                        slot.output_va + crate::mesh_emu::VS_MESH_IDX_OFFSET,
+                    );
+                }
                 if let Some(base_param) = emu.cs_base_param {
                     l.SetComputeRoot32BitConstant(base_param, base, 0);
                 }
@@ -5908,7 +5939,7 @@ impl State {
                 l,
                 &slot.output,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                out_read_state,
             );
             if !self.bind_emulated_gfx(list, p, emu, slot.output_va) {
                 return false;
@@ -5926,7 +5957,14 @@ impl State {
                     )
                 });
                 if !crate::mesh_emu::skip_draw() {
-                    l.DrawInstanced(count * emu.info.max_primitives * 3, 1, 0, 0);
+                    if emu.info.vs_mesh {
+                        self.input_index = None;
+                        let ibv = crate::mesh_emu::vs_mesh_ibv(slot, bufs);
+                        l.IASetIndexBuffer(Some(&ibv));
+                        l.DrawIndexedInstanced(count * emu.info.max_primitives * 3, 1, 0, 0, 0);
+                    } else {
+                        l.DrawInstanced(count * emu.info.max_primitives * 3, 1, 0, 0);
+                    }
                 }
             }
             base += count;
@@ -5973,7 +6011,7 @@ impl State {
         {
             return false;
         }
-        let cap = bufs.group_cap(emu.info.group_bytes());
+        let cap = bufs.group_cap_for(&emu.info);
         if cap == 0 {
             return false;
         }
@@ -6000,13 +6038,9 @@ impl State {
             let Some(cs_binding) = self.resolve_stage_for_batch(list, &emu.cs_stage) else {
                 return false;
             };
-            let mut gfx_bindings = crate::mesh_emu::GfxBindings::Zero;
-            for stage in &p.stages {
-                let Some(resolved) = self.resolve_stage_for_batch(list, stage) else {
-                    return false;
-                };
-                gfx_bindings.push(resolved);
-            }
+            let Some(gfx_bindings) = self.resolve_gfx_bindings_for_batch(list, p, emu, &cs_binding) else {
+                return false;
+            };
             self.targets_used(list);
             let kept_key = (list.id(), self.pipeline);
             if self.mesh_emu_kept != kept_key {
@@ -6030,9 +6064,11 @@ impl State {
                 cs_pso: emu.cs_pso.clone(),
                 cs_root: emu.cs_root.clone(),
                 cs_uav_param: emu.cs_uav_param,
+                cs_idx_uav_param: emu.cs_idx_uav_param,
                 cs_base_param: emu.cs_base_param,
                 cs_map_param: emu.cs_map_param,
                 cs_binding,
+                vs_mesh: emu.info.vs_mesh,
                 gfx_pso: p.pso.clone(),
                 gfx_root: p.root.clone(),
                 gfx_srv_param: emu.gfx_srv_param,
@@ -6063,7 +6099,8 @@ impl State {
         let l = &list.list;
         crate::mesh_emu::uav_barrier_all(l);
         let ind_before = list.mesh_emu_take_indirect(slot.index);
-        let out_before = list.mesh_emu_take_output(slot.index);
+        let out_before = list.mesh_emu_take_output(slot.index, emu.info.vs_mesh);
+        let out_read_state = crate::mesh_emu::output_read_state(emu.info.vs_mesh);
         if single_fast {
             crate::mesh_emu::transitions(
                 l,
@@ -6155,13 +6192,19 @@ impl State {
                 l,
                 &slot.output,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                out_read_state,
             );
             return false;
         }
         // SAFETY: an open list with `emu.cs_root` bound and live indirect buffers.
         unsafe {
             l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+            if let Some(idx_param) = emu.cs_idx_uav_param {
+                l.SetComputeRootUnorderedAccessView(
+                    idx_param,
+                    slot.output_va + crate::mesh_emu::VS_MESH_IDX_OFFSET,
+                );
+            }
             if let Some(base_param) = emu.cs_base_param {
                 let base_val = if single_fast {
                     0
@@ -6198,7 +6241,7 @@ impl State {
             l,
             &slot.output,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            out_read_state,
         );
 
         if !self.bind_emulated_gfx(list, p, emu, slot.output_va) {
@@ -6219,14 +6262,28 @@ impl State {
                 )
             });
             if !crate::mesh_emu::skip_draw() {
-                l.ExecuteIndirect(
-                    &bufs.draw_sig,
-                    1,
-                    &slot.indirect,
-                    crate::mesh_emu::INDIRECT_DRAW_OFFSET,
-                    None,
-                    0,
-                );
+                if emu.info.vs_mesh {
+                    self.input_index = None;
+                    let ibv = crate::mesh_emu::vs_mesh_ibv(slot, bufs);
+                    l.IASetIndexBuffer(Some(&ibv));
+                    l.ExecuteIndirect(
+                        &bufs.draw_indexed_sig,
+                        1,
+                        &slot.indirect,
+                        crate::mesh_emu::INDIRECT_DRAW_INDEXED_OFFSET,
+                        None,
+                        0,
+                    );
+                } else {
+                    l.ExecuteIndirect(
+                        &bufs.draw_sig,
+                        1,
+                        &slot.indirect,
+                        crate::mesh_emu::INDIRECT_DRAW_OFFSET,
+                        None,
+                        0,
+                    );
+                }
             }
         }
 

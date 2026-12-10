@@ -5249,6 +5249,7 @@ struct Deferred {
     /// emit per-draw `-> COMMON` full-pipeline drains; transitioned back to
     /// `COMMON` once in `HostList::close()`.
     mesh_emu_out_srv: u64,
+    mesh_emu_out_ib: u64,
     mesh_emu_ind_arg: u64,
     mesh_emu_map_srv: u64,
     mesh_emu_compact_read: u64,
@@ -5299,6 +5300,7 @@ impl Deferred {
             fed_reads,
             ends_at_write,
             mesh_emu_out_srv,
+            mesh_emu_out_ib,
             mesh_emu_ind_arg,
             mesh_emu_map_srv,
             mesh_emu_compact_read,
@@ -5333,6 +5335,7 @@ impl Deferred {
         fed_reads.reuse();
         *ends_at_write = false;
         *mesh_emu_out_srv = 0;
+        *mesh_emu_out_ib = 0;
         *mesh_emu_ind_arg = 0;
         *mesh_emu_map_srv = 0;
         *mesh_emu_compact_read = 0;
@@ -12591,18 +12594,24 @@ impl HostList {
     }
 
     /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `output`
-    /// buffer on this list (`COMMON` on first use, else `NON_PIXEL_SHADER_RESOURCE`)
-    /// and marks it as `NON_PIXEL_SHADER_RESOURCE`.
-    pub(crate) fn mesh_emu_take_output(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+    /// buffer on this list (`COMMON` on first use, else `NON_PIXEL_SHADER_RESOURCE`
+    /// or `OUTPUT_READ_STATE_VS_MESH`) and records the next read state for `vs_mesh`.
+    pub(crate) fn mesh_emu_take_output(&self, idx: usize, vs_mesh: bool) -> D3D12_RESOURCE_STATES {
         self.mesh_emu_used.store(true, Ordering::Relaxed);
         let bit = 1u64 << idx;
         let mut d = self.deferred();
-        if (d.mesh_emu_out_srv & bit) != 0 {
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        let before = if (d.mesh_emu_out_srv & bit) != 0 {
+            crate::mesh_emu::output_read_state((d.mesh_emu_out_ib & bit) != 0)
         } else {
-            d.mesh_emu_out_srv |= bit;
             D3D12_RESOURCE_STATE_COMMON
+        };
+        d.mesh_emu_out_srv |= bit;
+        if vs_mesh {
+            d.mesh_emu_out_ib |= bit;
+        } else {
+            d.mesh_emu_out_ib &= !bit;
         }
+        before
     }
 
     /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `indirect`
@@ -12650,15 +12659,17 @@ impl HostList {
     /// Transitions all `mesh_emu` buffers touched by this recording back to
     /// `COMMON` in a single batched `ResourceBarrier` call at list close.
     fn mesh_emu_common(&self) {
-        let (out_mask, ind_mask, map_mask, compact_mask) = {
+        let (out_mask, out_ib_mask, ind_mask, map_mask, compact_mask) = {
             let mut d = self.deferred();
             let masks = (
                 d.mesh_emu_out_srv,
+                d.mesh_emu_out_ib,
                 d.mesh_emu_ind_arg,
                 d.mesh_emu_map_srv,
                 d.mesh_emu_compact_read,
             );
             d.mesh_emu_out_srv = 0;
+            d.mesh_emu_out_ib = 0;
             d.mesh_emu_ind_arg = 0;
             d.mesh_emu_map_srv = 0;
             d.mesh_emu_compact_read = 0;
@@ -12677,7 +12688,7 @@ impl HostList {
             if (out_mask & bit) != 0 {
                 barriers.push((
                     &slot.output,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    crate::mesh_emu::output_read_state((out_ib_mask & bit) != 0),
                     D3D12_RESOURCE_STATE_COMMON,
                 ));
             }
@@ -12787,6 +12798,7 @@ impl HostList {
             deferred.mesh_emu_batch_mask = 0;
             deferred.mesh_emu_om_tail.clear();
             deferred.mesh_emu_out_srv = 0;
+            deferred.mesh_emu_out_ib = 0;
             deferred.mesh_emu_ind_arg = 0;
             deferred.mesh_emu_map_srv = 0;
             deferred.mesh_emu_compact_read = 0;

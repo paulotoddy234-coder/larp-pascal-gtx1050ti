@@ -59,9 +59,21 @@ pub struct MeshEmu {
     pub reads_group_id: bool,
     pub vertex_outputs: Vec<MeshOutput>,
     pub prim_outputs: Vec<MeshOutput>,
+    /// True when the mesh shader was split into a `vs_6_6` vertex shader and
+    /// an index-only `cs_6_6` compute pass (`LARP_MESH_VS=1`).
+    pub vs_mesh: bool,
+    /// Lowered `vs_6_6` DXIL container when `vs_mesh` is true; empty otherwise.
+    pub vs_dxil: Vec<u8>,
+    /// Bit shift for packing `(slot_idx << vert_shift) | vert_idx` into `SV_VertexID`.
+    pub vert_shift: u8,
 }
 
 impl MeshEmu {
+    /// Computes the vertex-index bit shift for `max_vertices` (`ceil(log2(max(max_vertices, 1)))`).
+    pub fn vert_shift_for(max_vertices: u32) -> u8 {
+        max_vertices.max(1).next_power_of_two().trailing_zeros() as u8
+    }
+
     /// Bytes reserved per group for packed primitive index words.
     pub fn index_bytes(&self) -> u32 {
         self.max_primitives * 4
@@ -87,9 +99,14 @@ impl MeshEmu {
         self.prim_dwords * 4
     }
 
-    /// Total bytes occupied by one threadgroup in the intermediate buffer.
+    /// Total bytes occupied by one threadgroup in `u0` (4 bytes for `group_id` when
+    /// `vs_mesh`, or the packed index + vertex + primitive slice otherwise).
     pub fn group_bytes(&self) -> u32 {
-        self.prim_offset_bytes() + self.max_primitives * self.prim_stride_bytes()
+        if self.vs_mesh {
+            4
+        } else {
+            self.prim_offset_bytes() + self.max_primitives * self.prim_stride_bytes()
+        }
     }
 }
 
@@ -640,6 +657,9 @@ mod tests {
                 dword_offset: 0,
             }],
             prim_outputs: Vec::new(),
+            vs_mesh: false,
+            vs_dxil: Vec::new(),
+            vert_shift: 6,
         }
     }
 
