@@ -1082,6 +1082,19 @@ impl Queue {
 /// with the new memory, which replaces the arena only if it still lacks
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
+static ARENA_MAKE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn parse_tex_arena_serial(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+}
+
+fn arena_serial_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_tex_arena_serial(std::env::var("LARP_TEX_ARENA_SERIAL").ok().as_deref())
+    })
+}
+
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let want = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1093,6 +1106,20 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             Ok((cut, _)) => return Some(then(q, cut)),
             Err(want) => want,
         }
+    };
+    let _making = if matches!(want, Want::Arena) && arena_serial_enabled() {
+        let guard = ARENA_MAKE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            return None;
+        }
+        if let Ok((cut, _)) = q.cut(len, None) {
+            return Some(then(q, cut));
+        }
+        Some(guard)
+    } else {
+        None
     };
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -4906,5 +4933,24 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arena_serial_flag_defaults_off_and_parses_truthy_values() {
+        assert!(!parse_tex_arena_serial(None));
+        assert!(!parse_tex_arena_serial(Some("")));
+        assert!(!parse_tex_arena_serial(Some("0")));
+        assert!(!parse_tex_arena_serial(Some("false")));
+        assert!(!parse_tex_arena_serial(Some("off")));
+        assert!(parse_tex_arena_serial(Some("1")));
+        assert!(parse_tex_arena_serial(Some("true")));
+        assert!(parse_tex_arena_serial(Some("on")));
+        assert!(parse_tex_arena_serial(Some(" ON ")));
+        assert!(parse_tex_arena_serial(Some(" True ")));
     }
 }
