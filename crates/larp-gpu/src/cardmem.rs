@@ -275,6 +275,19 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
+/// Whether small host copies are packed into shared 256 KiB heaps
+/// (`crate::copyheaps`) instead of each being a committed buffer.
+/// Strictly opt-in: off by default unless `LARP_PACK_COPIES=1`.
+pub(crate) fn pack_copies() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| parse_pack_copies(std::env::var("LARP_PACK_COPIES").ok().as_deref()));
+    *ON
+}
+
+fn parse_pack_copies(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
@@ -357,4 +370,20 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_pack_copies;
+
+    #[test]
+    fn pack_copies_is_strictly_opt_in() {
+        assert!(!parse_pack_copies(None));
+        assert!(!parse_pack_copies(Some("")));
+        assert!(!parse_pack_copies(Some("0")));
+        assert!(!parse_pack_copies(Some("true")));
+        assert!(!parse_pack_copies(Some("on")));
+        assert!(!parse_pack_copies(Some(" 1")));
+        assert!(parse_pack_copies(Some("1")));
+    }
 }

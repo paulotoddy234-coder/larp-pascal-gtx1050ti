@@ -72,6 +72,8 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// One of the title's culling programs ([`Pending::culls`]).
+    culls: OnceLock<bool>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -106,6 +108,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            culls: OnceLock::new(),
         }
     }
 
@@ -127,6 +130,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            culls: OnceLock::new(),
         }
     }
 
@@ -301,6 +305,24 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    /// Whether any shader container belongs to one of the title's culling,
+    /// depth-pyramid, or count-reset programs: always waited for in full.
+    pub(crate) fn culls(&self) -> bool {
+        *self.culls.get_or_init(|| {
+            const NAMES: [&[u8]; 6] = [
+                b"BatchCull",
+                b"CullMeshlets",
+                b"DepthPyramid",
+                b"HiZ",
+                b"Hzb",
+                b"ResetCount",
+            ];
+            self.shaders
+                .iter()
+                .any(|s| NAMES.iter().any(|n| s.container.windows(n.len()).any(|w| w == *n)))
+        })
     }
 
     /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
@@ -1167,6 +1189,45 @@ pub(crate) fn making_now() -> u64 {
 /// What all of a frame's waits past its budget may take ([`wait_lasting`]).
 const LASTING_FRAME: Duration = Duration::from_secs(4);
 
+fn parse_lasting_live_wait_cap(raw: Option<&str>) -> Option<Duration> {
+    let ms = raw?.trim().parse::<u64>().ok()?;
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// Opt-in cap (`LARP_LASTING_LIVE_WAIT_MS=<ms>`) for `wait_lasting` on
+/// non-cull compute pipelines in world frames (`frame >= 60`). Unset, invalid,
+/// or `0` keeps the feature strictly off.
+fn lasting_live_wait_cap() -> Option<Duration> {
+    static CAP: OnceLock<Option<Duration>> = OnceLock::new();
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    let cap = *CAP.get_or_init(|| parse_lasting_live_wait_cap(std::env::var("LARP_LASTING_LIVE_WAIT_MS").ok().as_deref()));
+    if let Some(d) = cap {
+        LOGGED.call_once(|| {
+            let ms = d.as_millis() as u64;
+            tracing::info!(
+                ms,
+                "pipeline: LARP_LASTING_LIVE_WAIT_MS active for non-cull compute pipelines in world"
+            );
+        });
+    }
+    cap
+}
+
+/// Effective `wait_lasting` cap for `p` at `frame` when `cap` is configured.
+fn lasting_wait_cap_for(p: &Pending, frame: u64, cap: Option<Duration>) -> Option<Duration> {
+    let c = cap?;
+    if frame < 60
+        || !p.computes()
+        || p.culls()
+        || p.shaders
+            .iter()
+            .any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+    {
+        return None;
+    }
+    Some(c.min(LASTING_FRAME))
+}
+
 /// Waits on for `p` after the frame's budget ([`wait`]) when what its draw
 /// or dispatch writes would be lost for good: up to [`LASTING_FRAME`] for
 /// all of a frame's such waits together, and what is banked
@@ -1197,7 +1258,10 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         let (banked, at) = spent.bank.unwrap_or((LASTING_BANK, now));
         let room = (banked + now.duration_since(at) / 4).min(LASTING_BANK);
         spent.bank = Some((room, now));
-        let left = LASTING_FRAME.saturating_sub(spent.frame_spent).min(room);
+        let mut left = LASTING_FRAME.saturating_sub(spent.frame_spent).min(room);
+        if let Some(cap) = lasting_wait_cap_for(p, frame, lasting_live_wait_cap()) {
+            left = left.min(cap);
+        }
         spent.frame_spent += left;
         if let Some((banked, _)) = spent.bank.as_mut() {
             *banked = banked.saturating_sub(left);
@@ -3480,6 +3544,68 @@ mod tests {
         // The successor's own guard clears it.
         drop(Making::new(&taken.maker, worker_id(5)));
         assert_eq!(taken.maker.load(Ordering::Acquire), 0);
+    }
+
+    fn pending_with_container(stage: &'static str, hash: &str, container: Vec<u8>) -> Arc<Pending> {
+        let shader = Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            ambient: None,
+            container,
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            position_only: OnceLock::new(),
+        });
+        Arc::new(Pending::new(vec![shader], None))
+    }
+
+    #[test]
+    fn pending_culls_detects_culling_shader_containers() {
+        for name in [
+            b"CS_Tree_BatchCull_01".as_slice(),
+            b"CS_CullMeshlets".as_slice(),
+            b"CS_DepthPyramid_Downsample".as_slice(),
+            b"CS_BuildHiZ".as_slice(),
+            b"CS_HzbMip".as_slice(),
+            b"CS_ResetCount".as_slice(),
+        ] {
+            let p = pending_with_container("compute", "cull", name.to_vec());
+            assert!(p.culls(), "expected culls() for {:?}", String::from_utf8_lossy(name));
+        }
+        let regular = pending_with_container("compute", "regular", b"CS_ShadowRender".to_vec());
+        assert!(!regular.culls());
+    }
+
+    #[test]
+    fn lasting_wait_cap_for_gates_on_opt_in_frame_and_pipeline_kind() {
+        let cap_50 = Some(Duration::from_millis(50));
+        let compute = pending_with_container("compute", "regular_cs", b"CS_Regular".to_vec());
+        let cull = pending_with_container("compute", "cull_cs", b"CS_BatchCull".to_vec());
+        let bake = pending_with_container("pixel", crate::draw::BAKE_PIXEL_SHADERS[0], b"PS_Bake".to_vec());
+        let graphics = pending_with_container("pixel", "regular_ps", b"PS_Regular".to_vec());
+
+        // Unset or 0 keeps the feature strictly off.
+        assert_eq!(parse_lasting_live_wait_cap(None), None);
+        assert_eq!(parse_lasting_live_wait_cap(Some("")), None);
+        assert_eq!(parse_lasting_live_wait_cap(Some("0")), None);
+        assert_eq!(parse_lasting_live_wait_cap(Some("bad")), None);
+        assert_eq!(parse_lasting_live_wait_cap(Some("50")), cap_50);
+        assert_eq!(lasting_wait_cap_for(&compute, 60, None), None);
+
+        // Early boot frames (< 60) keep full wait.
+        assert_eq!(lasting_wait_cap_for(&compute, 59, cap_50), None);
+
+        // Culling compute shaders, bake pixel shaders, and graphics pipelines are never capped.
+        assert_eq!(lasting_wait_cap_for(&cull, 60, cap_50), None);
+        assert_eq!(lasting_wait_cap_for(&bake, 60, cap_50), None);
+        assert_eq!(lasting_wait_cap_for(&graphics, 60, cap_50), None);
+
+        // Regular compute shaders at frame >= 60 are capped (and bounded by LASTING_FRAME).
+        assert_eq!(lasting_wait_cap_for(&compute, 60, cap_50), cap_50);
+        assert_eq!(
+            lasting_wait_cap_for(&compute, 120, Some(Duration::from_secs(10))),
+            Some(LASTING_FRAME)
+        );
     }
 }
 
