@@ -1282,6 +1282,10 @@ pub fn generate_settings_ini_from_preset(
     ));
     lines.push("texture_streaming_quality = high".to_string());
     lines.push("ped_max_texture_quality = high".to_string());
+    if !matches!(profile, ProfileId::RtxOrRx6000) {
+        lines.push("tree_quality = medium".to_string());
+        lines.push("tree_tessellation_enabled = off".to_string());
+    }
     lines.push("exposure = default".to_string());
 
     lines.join("\n") + "\n"
@@ -1370,6 +1374,9 @@ pub fn build_launch_env(
     env.insert("LARP_RESIDENCY_PRIORITY".to_string(), "0".to_string());
     env.insert("LARP_TEXTURE_AT_CACHE".to_string(), "1".to_string());
     env.insert("LARP_COPY_MEMO".to_string(), "1".to_string());
+    env.insert("LARP_QUERY_POOL".to_string(), "1".to_string());
+    env.insert("LARP_ASYNC_LOG".to_string(), "1".to_string());
+    env.insert("LARP_DSTORAGE_URGENT".to_string(), "1".to_string());
 
     // Read cache v2 on SSD for games stored on slow mechanical HDDs.
     if options.ssd_read_cache {
@@ -1569,6 +1576,9 @@ mod tests {
         assert_eq!(env.get("LARP_RESIDENCY_PRIORITY").map(String::as_str), Some("0"));
         assert_eq!(env.get("LARP_TEXTURE_AT_CACHE").map(String::as_str), Some("1"));
         assert_eq!(env.get("LARP_COPY_MEMO").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_QUERY_POOL").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_ASYNC_LOG").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_DSTORAGE_URGENT").map(String::as_str), Some("1"));
         assert!(!env.contains_key("LARP_PACK_COPIES"));
         assert_eq!(env.get("LARP_MESH_EMU_COMPACT").map(String::as_str), Some("0"));
         assert_eq!(env.get("LARP_XMEM_LAZY_PHYSICAL").map(String::as_str), Some("1"));
@@ -1741,6 +1751,8 @@ mod tests {
         assert!(ini.contains("upscaler_mode = ultra performance"));
         assert!(ini.contains("frame_generation = 4x"));
         assert!(ini.contains("texture_detail = 2 levels down"));
+        assert!(ini.contains("tree_quality = medium"));
+        assert!(ini.contains("tree_tessellation_enabled = off"));
     }
 
     #[test]
@@ -1778,6 +1790,7 @@ mod tests {
         assert!(ini.contains("upscaler_mode = balanced"));
         assert!(ini.contains("frame_generation = off"));
         assert!(ini.contains("texture_detail = default"));
+        assert!(!ini.contains("tree_quality = medium"));
 
         let env = build_launch_env(
             rec.profile,
