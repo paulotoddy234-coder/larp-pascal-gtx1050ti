@@ -4,9 +4,9 @@ This is **LarpCity's larp** (v1.3.1-rc.3, GPL-3.0-or-later) merged with communit
 an Xbox Series title you own on **GPUs without mesh shaders and without DXR 1.1**, tested on a
 **GTX 1050 Ti 4 GB + i5-6500 (4 cores) + 8 GB RAM**. It contains **no game files, code or assets**.
 
-Honest numbers on that PC (`auto-v4-936p`, `1664x936`, Series S profile, FSR 3.1 Ultra Performance + MVFG 4x):
-- **Real FPS**: **10.2 median** (p25 **9.5**, max **15.2**, **10.2** in heavy 3500–5500 draw scenes — up +31% median / +53% p25 over the `7.8` baseline)
-- **Displayed with 4x frame generation**: **~31–50 fps**, crisp visuals with zero GPU errors
+Honest numbers on that PC (`1664x936`, Series S profile, FSR 3.1 Ultra Performance + MVFG 4x):
+- **`auto-v11` (`tree_quality=medium`, v0.2.1 default)**: **9.3 real median FPS** (10.7 in 2000–3500 draws, ~35–46 fps displayed with MVFG 4x), crisp 3D trees with zero blocky cutouts, **-63% DirectStorage hitches (`26` vs `70`)**, worst hitch `1151.5 ms`.
+- **`auto-v4-936p` (`tree_quality=low`)**: **10.2 real median FPS** (p25 **9.5**, max **15.2**, **10.2** in heavy 3500–5500 draw scenes), `82` world hitches.
 
 ## What is in here (on top of upstream LarpCity)
 - **Old Wolf's Mesh-as-VS (`LARP_MESH_VS=1`)** (from `bymsec/victory-rx580` `84b3f22`) + **Deferred PS-store batching (`LARP_MESH_EMU_DEFER_PS_STORES=1`)** (from `balci3/Vice-Pascal` `d601372`): translates mesh emulation into an index-only compute prepass + standard vertex shader, using **0 extra VRAM** and eliminating immediate per-draw flushes (`imm=0`).
@@ -23,13 +23,14 @@ Honest numbers on that PC (`auto-v4-936p`, `1664x936`, Series S profile, FSR 3.1
 - **Low-VRAM & Low-RAM knobs** (all off unless set): `LARP_MESH_EMU_COMPACT=0`, `LARP_MESH_EMU_SLOTS=32`, `LARP_MESH_EMU_MB=4`, `LARP_CARD_HEAP_MB=16`, `LARP_TEXHEAP_BLOCK_MB=16`, `LARP_OWNED_SLAB_SLACK_MB=16`, `LARP_SHADOW_CARD_MAX_MB=128`, `LARP_KEPT_MIPS_MB=0`, `LARP_XMEM_LAZY_PHYSICAL=1`, `LARP_PC_HEAP_MB=16`, `LARP_SCRATCH_SPARE_MB=16`, `LARP_SNAPSHOT_POOL_MB=8`, `LARP_PIECES_UPLOAD_MB=8`, `LARP_DSTORAGE_QUEUE_MB=32`, `LARP_TITLE_MEMORY=title`, `LARP_RESIDENCY_PRIORITY=0`, `LARP_TEXTURE_AT_CACHE=1`, `LARP_COPY_MEMO=1`.
 - **Shade without RT & Shadows**: `LARP_AMBIENT_SKY=1.0 LARP_AMBIENT_SCALE=2 LARP_AMBIENT_AO_SAMPLES=4 LARP_AMBIENT_EVERY=4 LARP_AMBIENT_SPECULAR=0`, `LARP_SKIP_SHADOW_MESH=far` (also supports Vice-Pascal's opt-in `sun`/`sunonly`/`sun=N` and `smart3`/`smart3=N`; keep `far` on GTX 1050 Ti — `sun` hit `10.20` med FPS with `tree_quality=medium` in `auto-v12-beauty-sun` but increased hitches `82 -> 106` and added shaded speckles).
 
-## Recommended Settings on GTX 1050 Ti 4 GB + 8 GB RAM (`auto-v4-936p` champion)
+## Recommended Settings on GTX 1050 Ti 4 GB + 8 GB RAM (`v0.2.1` / `auto-v11` champion)
 ```powershell
 $env:LARP_RESOLUTION = '1664x936'          # FSR internal render 560x320 (+31% real fps, no FSR4 crash)
 $env:LARP_MESH_VS = '1'                    # run pre-load once when enabling
 $env:LARP_MESH_EMU_DEFER_PS_STORES = '1'
 $env:LARP_CLZERO_PATCH = '1'; $env:LARP_PAGER_BACKOFF = '1'; $env:LARP_MT_DETILE = '1'
 $env:LARP_HEAPFEED_SHARDS = '1'; $env:LARP_TEX_ARENA_SERIAL = '1'
+$env:LARP_QUERY_POOL = '1'; $env:LARP_ASYNC_LOG = '1'; $env:LARP_DSTORAGE_URGENT = '1'
 $env:LARP_AMBIENT_SKY = '1.0'; $env:LARP_AMBIENT_SCALE = '2'; $env:LARP_AMBIENT_AO_SAMPLES = '4'
 $env:LARP_AMBIENT_EVERY = '4'; $env:LARP_AMBIENT_SPECULAR = '0'
 $env:LARP_SKIP_SHADOW_MESH = 'far'; $env:LARP_TITLE_MEMORY = 'title'
@@ -42,7 +43,7 @@ $env:LARP_XMEM_LAZY_PHYSICAL = '1'; $env:LARP_PC_HEAP_MB = '16'; $env:LARP_SCRAT
 $env:LARP_SNAPSHOT_POOL_MB = '8'; $env:LARP_PIECES_UPLOAD_MB = '8'; $env:LARP_DSTORAGE_QUEUE_MB = '32'
 ```
 In `settings.ini`: `upscaler = fsr`, `upscaler_mode = ultra performance`, `upscaler_sharpening = 0`, `frame_generation = 4x`,
-`frame_generator = mvfg`, `texture_detail = 1 level down`, console `series-s`. MVFG needs the AMD FSR 3.1 DLLs in `fsr\` (from AMD's FidelityFX SDK release, not shipped here).
+`frame_generator = mvfg`, `texture_detail = 1 level down`, `tree_quality = medium` (clean 3D trees; set `low` for `~10.2` med FPS), `tree_tessellation_enabled = off`, console `series-s`. MVFG needs the AMD FSR 3.1 DLLs in `fsr\` (from AMD's FidelityFX SDK release, not shipped here).
 
 ## Building
 Same as upstream larp (Rust, MSVC, Windows SDK with dxc): `cargo build --release -p larp`.
