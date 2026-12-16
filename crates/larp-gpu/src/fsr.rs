@@ -98,6 +98,7 @@ const OUTPUT: usize = 6;
 const REQUIRED: [usize; 3] = [0, 1, 2];
 
 /// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
+const FFX_HDR: u32 = 1 << 0;
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
@@ -429,6 +430,15 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             })
             .collect();
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+        let hdr = ctx_flags & FFX_HDR != 0;
+        let plan = crate::sharpen::fsr_plan();
+        let sharpen_src = if let (crate::sharpen::FsrPlan::HdrRcas(s), Some(out_res)) = (plan, host[OUTPUT])
+            && missing.is_empty()
+        {
+            crate::sharpen::prepare_target(out_res.as_raw(), hdr, s)
+        } else {
+            None
+        };
         let mut result = None;
         if missing.is_empty() {
             let mut d = title;
@@ -437,23 +447,51 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
+                    Some(h) if i == OUTPUT => match sharpen_src {
+                        Some((ref src, _, _)) => ffx::resource(src, stated),
+                        None => ffx::resource(h, stated),
+                    },
                     Some(h) => ffx::resource(h, stated),
                     None => ffx::Resource::NONE,
                 };
             }
             crate::cardzones::own(list, card_name(runtime.library));
-            let sharpness = crate::sharpen::strength();
-            d.sharpen = u8::from(sharpness > 0.0);
-            d.sharpness = sharpness;
+            match plan {
+                crate::sharpen::FsrPlan::Native(s) => {
+                    d.sharpen = 1;
+                    d.sharpness = s;
+                }
+                crate::sharpen::FsrPlan::HdrRcas(_) | crate::sharpen::FsrPlan::Off => {
+                    d.sharpen = 0;
+                    d.sharpness = 0.0;
+                }
+            }
             if runtime.library == ffx::Library::Amd {
                 if let Some(pre_exposure) = pre_exposure_override() {
                     d.pre_exposure = pre_exposure;
                 }
             }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ref src, _, _)) = sharpen_src {
+                list.keep(src);
+            }
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
             result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            if result == Some(ffx::OK)
+                && let (Some((src, s, mode)), Some(out_res)) = (sharpen_src, host[OUTPUT])
+            {
+                static LOGGED_HDR_RCAS: AtomicBool = AtomicBool::new(false);
+                if !LOGGED_HDR_RCAS.swap(true, Relaxed) {
+                    tracing::info!(
+                        strength = s,
+                        mode = mode.label(),
+                        hdr,
+                        "upscaler (FidelityFX): HDR-safe sharpening active (LARP_FSR_RCAS)"
+                    );
+                }
+                crate::sharpen::record_from(list, state, &src, out_res.as_raw(), hdr, s, mode);
+            }
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
