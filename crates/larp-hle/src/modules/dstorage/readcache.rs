@@ -49,6 +49,8 @@ struct Shared {
     dir: PathBuf,
     cap: u64,
     v2: bool,
+    hdd_serial: bool,
+    readahead_blocks: usize,
     state: Mutex<State>,
     /// 8-slot MRU tracker of `(key, next_expected_block)` for sequential read-ahead.
     /// Kept strictly disjoint from `state` (never lock both at the same time).
@@ -98,6 +100,7 @@ impl HitBytes {
 }
 
 static CACHE: OnceLock<Option<Cache>> = OnceLock::new();
+static HDD_READ_LOCK: Mutex<()> = Mutex::new(());
 
 /// The size asked for by `LARP_READ_CACHE_GB` (`None`: off).
 fn asked() -> Option<u64> {
@@ -114,6 +117,40 @@ fn parse_v2_val(v: &str) -> bool {
 /// Whether opt-in `LARP_READ_CACHE_V2` is enabled (`1`, `true`, or `on`, case-insensitive).
 fn v2_enabled() -> bool {
     std::env::var("LARP_READ_CACHE_V2").ok().is_some_and(|v| parse_v2_val(&v))
+}
+
+fn parse_hdd_serial(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Whether opt-in `LARP_READ_CACHE_HDD_SERIAL` is enabled (`1`).
+fn hdd_serial_enabled() -> bool {
+    parse_hdd_serial(std::env::var("LARP_READ_CACHE_HDD_SERIAL").ok().as_deref())
+}
+
+fn parse_readahead_blocks(value: Option<&str>) -> usize {
+    let Some(v) = value else {
+        return READAHEAD_BLOCKS;
+    };
+    v.trim()
+        .parse::<usize>()
+        .ok()
+        .map_or(READAHEAD_BLOCKS, |n| n.min(MAX_COALESCE_BLOCKS))
+}
+
+fn readahead_blocks_override() -> usize {
+    parse_readahead_blocks(std::env::var("LARP_READ_CACHE_READAHEAD").ok().as_deref())
+}
+
+fn lower_writer_thread_priority() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for the calling thread.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
 }
 
 fn scan_dir(dir: &PathBuf) -> Option<State> {
@@ -142,37 +179,57 @@ fn scan_dir(dir: &PathBuf) -> Option<State> {
     Some(state)
 }
 
+#[allow(dead_code)]
 fn open_with(dir: PathBuf, cap: u64, v2: bool) -> Option<Cache> {
+    open_with_config(dir, cap, v2, false, READAHEAD_BLOCKS)
+}
+
+fn open_with_config(
+    dir: PathBuf,
+    cap: u64,
+    v2: bool,
+    hdd_serial: bool,
+    readahead_blocks: usize,
+) -> Option<Cache> {
+    let readahead_blocks = readahead_blocks.min(MAX_COALESCE_BLOCKS);
     let state = scan_dir(&dir)?;
-    if v2 {
-        tracing::info!(
-            dir = %dir.display(),
-            blocks = state.have.len(),
-            mb = state.bytes >> 20,
-            cap_gb = cap as f64 / f64::from(1u32 << 30),
-            writers = 2usize,
-            queue = QUEUE_V2 * 2,
-            max_coalesce = MAX_COALESCE_BLOCKS,
-            readahead = READAHEAD_BLOCKS,
-            "read cache: on (LARP_READ_CACHE_GB, LARP_READ_CACHE_V2=1): raw bytes of the title's file reads are kept on this drive"
-        );
-    } else {
-        tracing::info!(
-            dir = %dir.display(),
-            blocks = state.have.len(),
-            mb = state.bytes >> 20,
-            cap_gb = cap as f64 / f64::from(1u32 << 30),
-            "read cache: on (LARP_READ_CACHE_GB): raw bytes of the title's file reads are kept on this drive"
-        );
-    }
     let shared = Arc::new(Shared {
         dir,
         cap,
         v2,
+        hdd_serial,
+        readahead_blocks,
         state: Mutex::new(state),
         recent: Mutex::new([(0, EMPTY_NEXT_BLOCK); 8]),
         stats: Stats::default(),
     });
+    {
+        let s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if v2 {
+            tracing::info!(
+                dir = %shared.dir.display(),
+                blocks = s.have.len(),
+                mb = s.bytes >> 20,
+                cap_gb = cap as f64 / f64::from(1u32 << 30),
+                writers = 2usize,
+                queue = QUEUE_V2 * 2,
+                max_coalesce = MAX_COALESCE_BLOCKS,
+                hdd_serial = shared.hdd_serial,
+                readahead = shared.readahead_blocks,
+                "read cache: on (LARP_READ_CACHE_GB, LARP_READ_CACHE_V2=1): raw bytes of the title's file reads are kept on this drive"
+            );
+        } else {
+            tracing::info!(
+                dir = %shared.dir.display(),
+                blocks = s.have.len(),
+                mb = s.bytes >> 20,
+                cap_gb = cap as f64 / f64::from(1u32 << 30),
+                hdd_serial = shared.hdd_serial,
+                readahead = shared.readahead_blocks,
+                "read cache: on (LARP_READ_CACHE_GB): raw bytes of the title's file reads are kept on this drive"
+            );
+        }
+    }
     let mut txs = Vec::with_capacity(if v2 { 2 } else { 1 });
     if v2 {
         for idx in 0..2 {
@@ -181,6 +238,7 @@ fn open_with(dir: PathBuf, cap: u64, v2: bool) -> Option<Cache> {
             std::thread::Builder::new()
                 .name(format!("larp-read-cache-{idx}"))
                 .spawn(move || {
+                    lower_writer_thread_priority();
                     for (name, bytes) in rx {
                         write_block_v2(&writer_shared, &name, &bytes);
                     }
@@ -194,6 +252,7 @@ fn open_with(dir: PathBuf, cap: u64, v2: bool) -> Option<Cache> {
         std::thread::Builder::new()
             .name("larp-read-cache".into())
             .spawn(move || {
+                lower_writer_thread_priority();
                 for (name, bytes) in rx {
                     write_block_v1(&writer_shared, &name, &bytes);
                 }
@@ -209,7 +268,13 @@ fn open_with(dir: PathBuf, cap: u64, v2: bool) -> Option<Cache> {
 pub(crate) fn open(dir: PathBuf) {
     CACHE.get_or_init(|| {
         let cap = asked()?;
-        open_with(dir, cap, v2_enabled())
+        open_with_config(
+            dir,
+            cap,
+            v2_enabled(),
+            hdd_serial_enabled(),
+            readahead_blocks_override(),
+        )
     });
 }
 
@@ -391,6 +456,15 @@ fn read_exact_at(file: &std::fs::File, mut at: u64, mut out: &mut [u8]) -> std::
     Ok(())
 }
 
+fn read_source_at(shared: &Shared, file: &std::fs::File, at: u64, out: &mut [u8]) -> std::io::Result<()> {
+    if shared.hdd_serial {
+        let _guard = HDD_READ_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        read_exact_at(file, at, out)
+    } else {
+        read_exact_at(file, at, out)
+    }
+}
+
 fn is_sequential_miss(shared: &Shared, key: u64, start_block: u64) -> bool {
     let slots = shared.recent.lock().unwrap_or_else(|e| e.into_inner());
     slots
@@ -418,6 +492,7 @@ fn plan_miss_run(
     end_block: u64,
     total_file_blocks: u64,
     sequential: bool,
+    max_readahead: usize,
 ) -> (usize, usize) {
     let s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
     let mut req_blocks = 0usize;
@@ -433,9 +508,10 @@ fn plan_miss_run(
     if req_blocks == 0 {
         return (0, 0);
     }
+    let max_readahead = max_readahead.min(MAX_COALESCE_BLOCKS);
     let mut readahead_blocks = 0usize;
-    if sequential {
-        while readahead_blocks < READAHEAD_BLOCKS
+    if sequential && max_readahead > 0 {
+        while readahead_blocks < max_readahead
             && req_blocks + readahead_blocks < MAX_COALESCE_BLOCKS
             && b < total_file_blocks
         {
@@ -509,7 +585,7 @@ fn read_v1(
             c.shared.stats.hit_bytes.fetch_add(take as u64, Relaxed);
         } else {
             let mut bytes = vec![0; len as usize];
-            if let Err(e) = read_exact_at(file, start, &mut bytes) {
+            if let Err(e) = read_source_at(&c.shared, file, start, &mut bytes) {
                 return Some(Err(e));
             }
             out[at..at + take].copy_from_slice(&bytes[from..from + take]);
@@ -564,8 +640,15 @@ fn read_v2(
         }
 
         let sequential = is_sequential_miss(&c.shared, key, start_block);
-        let (req_blocks, mut readahead_blocks) =
-            plan_miss_run(&c.shared, key, start_block, end_block, total_file_blocks, sequential);
+        let (req_blocks, mut readahead_blocks) = plan_miss_run(
+            &c.shared,
+            key,
+            start_block,
+            end_block,
+            total_file_blocks,
+            sequential,
+            c.shared.readahead_blocks,
+        );
         if req_blocks == 0 {
             // Another thread cached `start_block` concurrently; retry as a hit.
             continue;
@@ -575,14 +658,14 @@ fn read_v2(
         let mut total_blocks = req_blocks + readahead_blocks;
         let mut run_end = ((start_block + total_blocks as u64) * BLOCK).min(size);
         let mut buf = vec![0u8; (run_end - run_start) as usize];
-        if let Err(e) = read_exact_at(file, run_start, &mut buf) {
+        if let Err(e) = read_source_at(&c.shared, file, run_start, &mut buf) {
             if readahead_blocks > 0 {
                 // Fall back once to reading only the requested missing blocks without read-ahead.
                 total_blocks = req_blocks;
                 readahead_blocks = 0;
                 run_end = ((start_block + total_blocks as u64) * BLOCK).min(size);
                 buf.resize((run_end - run_start) as usize, 0);
-                if let Err(e2) = read_exact_at(file, run_start, &mut buf) {
+                if let Err(e2) = read_source_at(&c.shared, file, run_start, &mut buf) {
                     return Some(Err(e2));
                 }
             } else {
@@ -718,6 +801,8 @@ mod tests {
                 dir,
                 cap,
                 v2: true,
+                hdd_serial: false,
+                readahead_blocks: READAHEAD_BLOCKS,
                 state: Mutex::new(State::default()),
                 recent: Mutex::new([(0, EMPTY_NEXT_BLOCK); 8]),
                 stats: Stats::default(),
@@ -951,5 +1036,50 @@ mod tests {
         c.read(key, file_size, &file, 7 * BLOCK, &mut b7).unwrap().unwrap();
         assert_eq!(&b7[..], &expected[(7 * BLOCK) as usize..file_size as usize]);
         assert_eq!(c.shared.stats.ram_hits.load(Relaxed), 5);
+    }
+
+    #[test]
+    fn parse_readahead_blocks_parses_clamps_and_defaults() {
+        assert_eq!(parse_readahead_blocks(None), 4);
+        assert_eq!(parse_readahead_blocks(Some("0")), 0);
+        assert_eq!(parse_readahead_blocks(Some("2")), 2);
+        assert_eq!(parse_readahead_blocks(Some("99")), MAX_COALESCE_BLOCKS);
+        assert_eq!(parse_readahead_blocks(Some("bad")), 4);
+    }
+
+    #[test]
+    fn parse_hdd_serial_is_strictly_opt_in() {
+        if std::env::var_os("LARP_READ_CACHE_HDD_SERIAL").is_none() {
+            assert!(!hdd_serial_enabled());
+        }
+        assert!(!parse_hdd_serial(None));
+        assert!(!parse_hdd_serial(Some("0")));
+        assert!(!parse_hdd_serial(Some("")));
+        assert!(!parse_hdd_serial(Some("true")));
+        assert!(parse_hdd_serial(Some("1")));
+    }
+
+    #[test]
+    fn open_with_config_respects_readahead_blocks_override() {
+        for (ra, expected_ra, expected_misses_after_two) in [(0usize, 0u64, 2u64), (2usize, 2u64, 4u64)] {
+            let tmp = TempDir::new(if ra == 0 { "ra-zero" } else { "ra-two" });
+            let cache_dir = tmp.0.join("cache");
+            let file_size = 6 * BLOCK;
+            let (file, expected) = make_source_file(&tmp.0, file_size);
+            let c = open_with_config(cache_dir, 32 * BLOCK, true, false, ra).unwrap();
+            let key = 0x5555_0000_0000_0001 + ra as u64;
+
+            let mut b0 = vec![0u8; BLOCK as usize];
+            c.read(key, file_size, &file, 0, &mut b0).unwrap().unwrap();
+            assert_eq!(&b0[..], &expected[..BLOCK as usize]);
+            assert_eq!(c.shared.stats.misses.load(Relaxed), 1);
+            assert_eq!(c.shared.stats.readahead_blocks.load(Relaxed), 0);
+
+            let mut b1 = vec![0u8; BLOCK as usize];
+            c.read(key, file_size, &file, BLOCK, &mut b1).unwrap().unwrap();
+            assert_eq!(&b1[..], &expected[BLOCK as usize..2 * BLOCK as usize]);
+            assert_eq!(c.shared.stats.readahead_blocks.load(Relaxed), expected_ra);
+            assert_eq!(c.shared.stats.misses.load(Relaxed), expected_misses_after_two);
+        }
     }
 }

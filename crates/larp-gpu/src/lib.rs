@@ -109,6 +109,7 @@ mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
+mod mip_bias;
 mod rt;
 mod sampler;
 mod sessionwatch;

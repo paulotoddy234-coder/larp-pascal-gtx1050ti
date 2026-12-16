@@ -47,7 +47,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
@@ -300,6 +300,9 @@ pub fn resetting() {
     crate::slotfree::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
+    if !answers() {
+        crate::mip_bias::set_scale(None);
+    }
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -315,16 +318,34 @@ pub fn answers() -> bool {
     wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
 }
 
+fn render_size_align() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("LARP_RENDER_SIZE_ALIGN").is_ok_and(|v| v == "1"));
+    *ON
+}
+
+fn sized(width: i32, height: i32, scale: f64, align_half_width: bool) -> (i32, i32) {
+    let side = |output: i32| {
+        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
+        lines.min(output / GRID).max(1) * GRID
+    };
+    let (mut w, h) = (side(width), side(height));
+    if align_half_width && w * 2 == width && h * 2 != height && w + GRID <= width {
+        w += GRID;
+    }
+    (w, h)
+}
+
 /// The render size on the path DLSS or FSR answers for an output of `width` x
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let scale = f64::from(f32::from_bits(taken() as u32));
-    let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-        lines.min(output / GRID).max(1) * GRID
-    };
-    (side(width), side(height))
+    let (w, h) = sized(width, height, scale, render_size_align());
+    if answers() && width > 0 {
+        crate::mip_bias::set_scale(Some(w as f32 / width as f32));
+    }
+    (w, h)
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -1597,6 +1618,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
+    if answers() && render[0] > 0 && upscale[0] > 0 {
+        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
+    }
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
@@ -1806,7 +1830,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{History, parse_negate_jitter, parse_preset, sized};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1884,6 +1908,15 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+    }
+
+    #[test]
+    fn render_size_align_bumps_exact_half_width_when_height_is_not_half() {
+        assert_eq!(sized(1280, 720, 0.5, true), (656, 368));
+        assert_eq!(sized(1920, 1080, 0.5, true), (976, 544));
+        assert_eq!(sized(1664, 936, 0.5, true), (848, 464));
+        assert_eq!(sized(1280, 720, 0.5, false), (640, 368));
+        assert_eq!(sized(2560, 1440, 0.5, true), (1280, 720));
     }
 }
 
