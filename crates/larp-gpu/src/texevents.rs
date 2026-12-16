@@ -3640,6 +3640,70 @@ pub(crate) struct Drained {
     pub(crate) mirrors: Vec<u64>,
 }
 
+fn drain_max_uploads() -> usize {
+    static VAL: OnceLock<usize> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("LARP_TEX_DRAIN_MAX_UPLOADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
+fn drain_max_bytes() -> u64 {
+    static VAL: OnceLock<u64> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("LARP_TEX_DRAIN_MAX_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |mb| mb.saturating_mul(1024 * 1024))
+    })
+}
+
+fn drain_max_ms() -> u64 {
+    static VAL: OnceLock<u64> = OnceLock::new();
+    *VAL.get_or_init(|| {
+        std::env::var("LARP_TEX_DRAIN_MAX_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    })
+}
+
+fn pending_upload_bytes(p: &Pending) -> u64 {
+    p.late
+        .shape
+        .footprints
+        .get()
+        .and_then(|f| f.as_ref())
+        .map_or(p.late.shape.size as u64, |f| f.total)
+}
+
+fn drain_slice_limit(uploads: &[Pending], max_uploads: usize, max_bytes: u64) -> usize {
+    if uploads.is_empty() {
+        return 0;
+    }
+    let mut limit = if max_uploads > 0 {
+        uploads.len().min(max_uploads)
+    } else {
+        uploads.len()
+    };
+    if max_bytes > 0 {
+        let mut sum = 0u64;
+        let mut count = 0usize;
+        for p in &uploads[..limit] {
+            let bytes = pending_upload_bytes(p);
+            if count > 0 && sum.saturating_add(bytes) > max_bytes {
+                break;
+            }
+            sum = sum.saturating_add(bytes);
+            count += 1;
+        }
+        limit = count.max(1);
+    }
+    limit
+}
+
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
@@ -3655,28 +3719,77 @@ pub(crate) fn take() -> Option<Drained> {
             mips::frame();
         }
     }
-    #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
+    let max_uploads = drain_max_uploads();
+    let max_bytes = drain_max_bytes();
+    let max_ms = drain_max_ms();
+    let mut read_count = 0usize;
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
     let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
-        });
-        for late in &unread {
-            read_late(late, true);
+        let mut time_exceeded =
+            max_ms > 0 && read_count > 0 && began.elapsed().as_millis() as u64 >= max_ms;
+        let unread: Vec<Arc<Late>> = if time_exceeded {
+            Vec::new()
+        } else {
+            with_queue(|q| {
+                let limit = drain_slice_limit(&q.uploads, max_uploads, max_bytes);
+                let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
+                q.uploads[..limit].iter().filter(unread).map(|p| p.late.clone()).collect()
+            })
+        };
+        if !time_exceeded {
+            for late in &unread {
+                if max_ms > 0 && read_count > 0 && began.elapsed().as_millis() as u64 >= max_ms {
+                    time_exceeded = true;
+                    break;
+                }
+                read_late(late, true);
+                read_count += 1;
+            }
         }
         let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
+            let mut limit = drain_slice_limit(&q.uploads, max_uploads, max_bytes);
+            let time_exceeded = time_exceeded
+                || (max_ms > 0 && read_count > 0 && began.elapsed().as_millis() as u64 >= max_ms);
+            if time_exceeded {
+                // Keep event order by taking only the contiguous ready prefix.
+                limit = q.uploads[..limit]
+                    .iter()
+                    .take_while(|p| !matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading))
+                    .count();
+            } else if q.uploads[..limit]
+                .iter()
+                .any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading))
+            {
                 return None;
             }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+            if limit == 0 && q.mirrors.is_empty() && q.unbind.is_empty() {
                 return Some(None);
             }
-            q.bytes = 0;
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            let pending = if limit == 0 {
+                Vec::new()
+            } else if limit >= q.uploads.len() {
+                q.bytes = 0;
+                std::mem::take(&mut q.uploads)
+            } else {
+                let drained: Vec<Pending> = q.uploads.drain(..limit).collect();
+                let drained_bytes: u64 = drained
+                    .iter()
+                    .map(|p| match *p.late.state() {
+                        Bytes::Read(_, bytes) => bytes,
+                        Bytes::Waiting | Bytes::Reading | Bytes::Dropped => 0,
+                    })
+                    .sum();
+                q.bytes = q.bytes.saturating_sub(drained_bytes);
+                drained
+            };
+            Some(Some((
+                pending,
+                std::mem::take(&mut q.mirrors),
+                std::mem::take(&mut q.unbind),
+            )))
         });
         match taken {
             Some(taken) => break taken?,
@@ -4952,5 +5065,79 @@ mod tests {
         assert!(parse_tex_arena_serial(Some("on")));
         assert!(parse_tex_arena_serial(Some(" ON ")));
         assert!(parse_tex_arena_serial(Some(" True ")));
+    }
+
+    fn test_pending(size: usize) -> Pending {
+        let layout = larp_formats::texture::Layout::new(&larp_formats::texture::Desc {
+            dimension: larp_formats::texture::Dimension::Tex2d,
+            width: 4,
+            height: 4,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: larp_formats::texture::Swizzle::LINEAR,
+        })
+        .unwrap();
+        let shape = Arc::new(Shape {
+            layout,
+            base: 0,
+            held: 0,
+            levels: 1,
+            size,
+            runs: vec![(0, size as u64)],
+            len: size as u64,
+            desc: [0; 14],
+            footprints: OnceLock::new(),
+        });
+        let hosted = Arc::new(Hosted {
+            desc: D3D12_RESOURCE_DESC::default(),
+            title: [0; 14],
+            made: OnceLock::new(),
+            kind: NEW,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: std::sync::atomic::AtomicU32::new(0),
+            left: AtomicBool::new(false),
+            entries: std::sync::atomic::AtomicU32::new(1),
+            rest: SHADER_READ,
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(0),
+        });
+        Pending {
+            late: Late::new(hosted, shape, 0x1000),
+            frame: 0,
+        }
+    }
+
+    #[test]
+    fn drain_slice_limit_respects_count_and_byte_caps() {
+        assert_eq!(drain_slice_limit(&[], 0, 0), 0);
+        assert_eq!(drain_slice_limit(&[], 4, 1024), 0);
+
+        let uploads = vec![
+            test_pending(100),
+            test_pending(200),
+            test_pending(300),
+            test_pending(400),
+        ];
+
+        // Unlimited
+        assert_eq!(drain_slice_limit(&uploads, 0, 0), 4);
+        // Count cap
+        assert_eq!(drain_slice_limit(&uploads, 2, 0), 2);
+        assert_eq!(drain_slice_limit(&uploads, 10, 0), 4);
+        // Byte cap (100 + 200 = 300 <= 350, + 300 = 600 > 350)
+        assert_eq!(drain_slice_limit(&uploads, 0, 350), 2);
+        assert_eq!(drain_slice_limit(&uploads, 0, 300), 2);
+        // Both caps: tighter wins
+        assert_eq!(drain_slice_limit(&uploads, 1, 1000), 1);
+        assert_eq!(drain_slice_limit(&uploads, 3, 350), 2);
+
+        // Single oversized upload still drains at least 1 item.
+        let oversized = vec![test_pending(1024), test_pending(64)];
+        assert_eq!(drain_slice_limit(&oversized, 0, 128), 1);
+        assert_eq!(drain_slice_limit(&oversized, 2, 128), 1);
     }
 }

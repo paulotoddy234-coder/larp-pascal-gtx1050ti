@@ -5594,6 +5594,18 @@ impl State {
             && !stage.walks_listed
     }
 
+    fn mesh_emu_gfx_stage_batch_safe(stage: &crate::pipeline::host::Stage) -> bool {
+        let t = stage.translated();
+        let allow_stores = stage.shader.stage == "pixel"
+            && crate::mesh_emu::defer_ps_stores_enabled();
+        (allow_stores || (!t.stores && !t.stores_images))
+            && stage.root_uavs.is_empty()
+            && !stage.plan.memory
+            && !stage.plan.structures
+            && !stage.heap_structures
+            && !stage.walks_listed
+    }
+
     /// Pre-resolves all descriptor tables, root constants, and root CBV/SRV/Table
     /// bindings for one read-only shader stage so it can be replayed inside a
     /// 3-phase batched emulated mesh flush.
@@ -5613,7 +5625,7 @@ impl State {
         if plan.memory && !plan.structures {
             crate::rt::walks_unbuilt(&stage.shader.hash);
         }
-        STORES.set(false);
+        STORES.set(t.stores);
         let mut made = std::mem::take(&mut self.scratch.made);
         made.clear();
         let list_view = if plan.lists {
@@ -5795,7 +5807,7 @@ impl State {
         }
         let can_batch = crate::mesh_emu::batch_enabled()
             && Self::mesh_emu_batch_safe(&emu.cs_stage)
-            && p.stages.iter().all(Self::mesh_emu_batch_safe);
+            && p.stages.iter().all(Self::mesh_emu_gfx_stage_batch_safe);
 
         if can_batch {
             self.ensure_mesh_emu_heaps(list);
@@ -6031,7 +6043,7 @@ impl State {
         let can_batch = single_fast
             && crate::mesh_emu::batch_enabled()
             && Self::mesh_emu_batch_safe(&emu.cs_stage)
-            && p.stages.iter().all(Self::mesh_emu_batch_safe);
+            && p.stages.iter().all(Self::mesh_emu_gfx_stage_batch_safe);
 
         if can_batch {
             self.ensure_mesh_emu_heaps(list);
