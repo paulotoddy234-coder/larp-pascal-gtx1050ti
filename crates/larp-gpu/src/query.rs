@@ -11,7 +11,7 @@
 //! the resolving list has run (`crate::list` `resolve_queries`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUERY_HEAP, Table, This, guid};
@@ -244,6 +244,63 @@ struct Chunk {
 // read once the list has run.
 unsafe impl Send for Chunk {}
 
+const MAX_POOLED_CHUNKS: usize = 32;
+static CHUNK_POOL: ChunkPool<Chunk> = ChunkPool::new();
+
+fn parse_query_pool(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|raw| {
+        let v = raw.to_string_lossy();
+        let v = v.trim();
+        v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn query_pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_query_pool(std::env::var_os("LARP_QUERY_POOL").as_deref());
+        if on {
+            tracing::info!(
+                max_pooled_chunks = MAX_POOLED_CHUNKS,
+                "query: LARP_QUERY_POOL=1, host occlusion query chunk pool enabled"
+            );
+        }
+        on
+    })
+}
+
+struct ChunkPool<T> {
+    idle: Mutex<Vec<T>>,
+}
+
+impl<T> ChunkPool<T> {
+    const fn new() -> Self {
+        Self { idle: Mutex::new(Vec::new()) }
+    }
+
+    fn acquire(&self, make: impl FnOnce() -> Option<T>) -> Option<T> {
+        let idle = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        // A driver allocation must never block another list's reset.
+        idle.or_else(make)
+    }
+
+    fn release(&self, chunks: &mut Vec<T>) {
+        if chunks.is_empty() {
+            return;
+        }
+        {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let keep = chunks.len().min(MAX_POOLED_CHUNKS.saturating_sub(idle.len()));
+            idle.extend(chunks.drain(chunks.len() - keep..));
+        }
+        // Release excess driver resources outside the pool lock.
+        chunks.clear();
+    }
+}
+
 /// A title query open on a host list.
 pub(crate) struct Open {
     answers: Arc<Answers>,
@@ -312,7 +369,12 @@ impl Queries {
         }
         let slot = self.used;
         if (slot / CHUNK) as usize >= self.chunks.len() {
-            match chunk() {
+            let new_chunk = if query_pool_on() {
+                CHUNK_POOL.acquire(chunk)
+            } else {
+                chunk()
+            };
+            match new_chunk {
                 Some(c) => self.chunks.push(c),
                 None => {
                     for q in &mut self.open {
@@ -609,6 +671,11 @@ pub(crate) fn reset(list: &crate::host::HostList) {
     q.segment = None;
     q.open.clear();
     q.held.clear();
+    if query_pool_on() {
+        // Deferred Written::Add steps borrow mapped addresses. Only reset after
+        // landing may recycle them. An unreset list drops its chunks outright.
+        CHUNK_POOL.release(&mut q.chunks);
+    }
     list.queries().touched.store(false, Ordering::Relaxed);
     list.queries().open.store(false, Ordering::Relaxed);
 }
@@ -742,7 +809,10 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod close_tests {
-    use super::drain_open;
+    use std::ffi::OsStr;
+    use std::sync::Arc;
+
+    use super::{ChunkPool, MAX_POOLED_CHUNKS, drain_open, parse_query_pool};
 
     #[test]
     fn draining_open_queries_keeps_the_vector_allocation() {
@@ -758,5 +828,65 @@ mod close_tests {
         assert!(open.is_empty());
         assert_eq!(open.as_ptr(), allocation);
         assert_eq!(open.capacity(), capacity);
+    }
+
+    #[test]
+    fn opt_in_parsing_defaults_off_and_accepts_truthy_words() {
+        assert!(!parse_query_pool(None));
+        for off in ["", "0", "off", "OFF", "false", "No", " 0 ", " off\r\n", "unknown"] {
+            assert!(!parse_query_pool(Some(OsStr::new(off))), "{off:?} should be off");
+        }
+        for on in ["1", "on", "ON", "true", "YES", " 1 ", "\ttrue\r\n"] {
+            assert!(parse_query_pool(Some(OsStr::new(on))), "{on:?} should be on");
+        }
+    }
+
+    #[test]
+    fn chunks_reuse_only_after_release_and_allocate_unlocked() {
+        let pool = ChunkPool::new();
+        let mut chunks = vec![pool
+            .acquire(|| {
+                assert!(pool.idle.try_lock().is_ok());
+                Some(7)
+            })
+            .unwrap()];
+        assert_eq!(pool.acquire(|| None), None);
+        pool.release(&mut chunks);
+        assert!(chunks.is_empty());
+        assert_eq!(pool.acquire(|| panic!("expected reuse")), Some(7));
+    }
+
+    #[test]
+    fn release_bounds_idle_chunks_to_max_and_drops_excess_unlocked() {
+        struct CheckDrop(std::sync::Weak<ChunkPool<CheckDrop>>);
+        impl Drop for CheckDrop {
+            fn drop(&mut self) {
+                if let Some(pool) = self.0.upgrade() {
+                    assert!(pool.idle.try_lock().is_ok());
+                }
+            }
+        }
+
+        assert_eq!(MAX_POOLED_CHUNKS, 32);
+        let pool = Arc::new(ChunkPool::new());
+        let mut batch: Vec<_> = (0..MAX_POOLED_CHUNKS + 5)
+            .map(|_| CheckDrop(Arc::downgrade(&pool)))
+            .collect();
+        pool.release(&mut batch);
+        assert!(batch.is_empty());
+        assert_eq!(pool.idle.lock().unwrap().len(), MAX_POOLED_CHUNKS);
+    }
+
+    #[test]
+    fn empty_release_skips_lock_and_unreset_drop_does_not_recycle() {
+        let pool = ChunkPool::new();
+        let chunk = Arc::new(());
+        let unreset = vec![pool.acquire(|| Some(chunk.clone())).unwrap()];
+        drop(unreset);
+        assert_eq!(Arc::strong_count(&chunk), 1);
+
+        let idle = pool.idle.lock().unwrap();
+        pool.release(&mut Vec::new());
+        assert!(idle.is_empty());
     }
 }

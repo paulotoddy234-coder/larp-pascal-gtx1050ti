@@ -507,7 +507,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, Request, Stamp, Option<std::time::Instant>, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -530,6 +530,7 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    urgent: bool,
 }
 
 // SAFETY: as for `Lane`.
@@ -579,6 +580,61 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
+const URGENT_AGE: std::time::Duration = std::time::Duration::from_millis(30);
+const URGENT_HIGH_CLASS_AGE: std::time::Duration = std::time::Duration::from_millis(10);
+const RESOURCE_RETRY_ATTEMPTS: usize = 4;
+
+fn parse_urgent(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|raw| {
+        let v = raw.to_string_lossy();
+        let v = v.trim();
+        v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn urgent_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_urgent(std::env::var_os("LARP_DSTORAGE_URGENT").as_deref());
+        if on {
+            tracing::info!(
+                "dstorage: LARP_DSTORAGE_URGENT=1, reader-0 aged-read priority boost and error-1450 retry enabled"
+            );
+        }
+        on
+    })
+}
+
+fn is_urgent_read(class: usize, age: std::time::Duration) -> bool {
+    age >= URGENT_AGE || (class >= 2 && age >= URGENT_HIGH_CLASS_AGE)
+}
+
+#[cfg(windows)]
+fn urgent_priority_for_worker(enabled: bool, reader: usize, urgent: bool) -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    if enabled && reader == 0 && urgent {
+        THREAD_PRIORITY_ABOVE_NORMAL
+    } else {
+        THREAD_PRIORITY_BELOW_NORMAL
+    }
+}
+
+#[cfg(windows)]
+fn set_worker_priority(priority: i32) -> bool {
+    // SAFETY: pseudo-handle is valid for the current thread.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            priority,
+        ) != 0
+    }
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -614,11 +670,12 @@ fn scheduler() -> Option<&'static Scheduler> {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
+        let _ = urgent_on();
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, i))
                     .is_ok()
             })
             .count();
@@ -659,15 +716,14 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, reader: usize) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
-    }
+    let base_priority = windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL;
+    #[cfg(windows)]
+    let mut current_priority = base_priority;
+    #[cfg(windows)]
+    // Keep decompression below title threads by default.
+    let _ = set_worker_priority(base_priority);
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -675,9 +731,21 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        #[cfg(windows)]
+        {
+            let desired = urgent_priority_for_worker(urgent_on(), reader, job.urgent);
+            if desired != current_priority && set_worker_priority(desired) {
+                current_priority = desired;
+            }
+        }
         stats::started(job.queued);
         let read_started = std::time::Instant::now();
         let result = execute(&job.request, job.into.as_ref());
+        #[cfg(windows)]
+        // Restore base priority right after the read so other cores are not starved.
+        if current_priority != base_priority && set_worker_priority(base_priority) {
+            current_priority = base_priority;
+        }
         larp_gpu::hitch::note_dstorage_read(
             u64::from(job.request.destination_size),
             read_started.elapsed().as_micros() as u64,
@@ -741,7 +809,7 @@ impl Lanes {
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
+                let (seq, req, _, _, _) = l.reads.front()?;
                 Some((key(l, *seq), id, *seq, staging_bytes(req)))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
@@ -771,7 +839,7 @@ impl Lanes {
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
+                    let (seq, req, _, _, _) = l.reads.front()?;
                     fits(staging_bytes(req)).then_some((key(l, *seq), id))
                 })
                 .min_by_key(|&(k, _)| k)
@@ -788,7 +856,8 @@ impl Lanes {
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let (seq, request, queued, queued_at, into) = lane.reads.pop_front()?;
+        let urgent = urgent_on() && queued_at.is_some_and(|at| is_urgent_read(class, at.elapsed()));
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -804,6 +873,7 @@ impl Lanes {
             into,
             staging,
             queued,
+            urgent,
         })
     }
 
@@ -844,11 +914,14 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let queued_at = urgent_on().then(std::time::Instant::now);
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => {
+                    lane.reads.push_back((seq, request, now, queued_at, into))
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
@@ -942,7 +1015,7 @@ fn close_lane(id: u64) {
             }
         }
     }
-    for (_, r, _, into) in lane.reads.drain(..) {
+    for (_, r, _, _, into) in lane.reads.drain(..) {
         destinations.remove(r.address_destination());
         if let Some(into) = into {
             dropped.push(into);
@@ -1435,27 +1508,68 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
-    let mut done = 0;
     let cached = state.id.as_ref().filter(|_| readcache::on()).and_then(|id| {
         let (key, size) = id.read_cache_key();
         readcache::read(key, size, file, request.offset, out)
     });
     let read = if let Some(result) = cached {
         result.map_err(|error| from_win32(&error))
-    } else { loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    } };
+    } else {
+        read_exact_at(file, out, request.offset, urgent_on())
+    };
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
     read
+}
+
+fn read_exact_at(
+    file: &std::fs::File,
+    out: &mut [u8],
+    offset: u64,
+    retry_1450: bool,
+) -> Result<(), HRESULT> {
+    read_exact_with(
+        out,
+        offset,
+        retry_1450,
+        |buf, at| file.seek_read(buf, at),
+        |attempt| {
+            let ms = if attempt <= 1 { 1 } else { 2 };
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        },
+    )
+}
+
+fn read_exact_with(
+    out: &mut [u8],
+    offset: u64,
+    retry_1450: bool,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    mut backoff: impl FnMut(usize),
+) -> Result<(), HRESULT> {
+    use windows_sys::Win32::Foundation::ERROR_NO_SYSTEM_RESOURCES;
+
+    let mut done = 0;
+    let mut resource_attempts = 0usize;
+    while done < out.len() {
+        match read(&mut out[done..], offset + done as u64) {
+            Ok(0) => return Err(END_OF_FILE),
+            Ok(n) => done += n,
+            Err(error)
+                if retry_1450
+                    && error.raw_os_error() == Some(ERROR_NO_SYSTEM_RESOURCES as i32) =>
+            {
+                resource_attempts += 1;
+                if resource_attempts >= RESOURCE_RETRY_ATTEMPTS {
+                    return Err(from_win32(&error));
+                }
+                backoff(resource_attempts);
+            }
+            Err(error) => return Err(from_win32(&error)),
+        }
+    }
+    Ok(())
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -1801,7 +1915,7 @@ mod queue_tests {
         }
         assert_eq!(lanes.next_seq, 12);
         let mut reads: Vec<_> = lanes.lanes.values().flat_map(|lane| {
-            lane.reads.iter().map(|(seq, request, _, _)| (*seq, request.tag))
+            lane.reads.iter().map(|(seq, request, _, _, _)| (*seq, request.tag))
         }).collect();
         reads.sort_unstable();
         assert_eq!(reads, (0..12).map(|n| (n, n)).collect::<Vec<_>>());
@@ -2187,5 +2301,139 @@ mod queue_tests {
         );
         larp_gpu::mips::release(handle);
         release(q);
+    }
+
+    #[test]
+    fn urgent_opt_in_parsing_defaults_off_and_accepts_truthy_words() {
+        use std::ffi::OsStr;
+
+        assert!(!parse_urgent(None));
+        for off in ["", "0", "off", "OFF", "false", "No", " 0 ", " off\r\n", "unknown"] {
+            assert!(!parse_urgent(Some(OsStr::new(off))), "{off:?} should be off");
+        }
+        for on in ["1", "on", "ON", "true", "YES", " 1 ", "\ttrue\r\n"] {
+            assert!(parse_urgent(Some(OsStr::new(on))), "{on:?} should be on");
+        }
+    }
+
+    #[test]
+    fn urgent_boost_applies_only_to_reader_zero_for_aged_or_high_class_reads() {
+        use std::time::Duration;
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+
+        for (class, ms, expected_urgent) in [
+            (0, 29, false),
+            (0, 30, true),
+            (1, 10, false),
+            (1, 29, false),
+            (1, 30, true),
+            (2, 9, false),
+            (2, 10, true),
+            (2, 35, true),
+        ] {
+            let urgent = is_urgent_read(class, Duration::from_millis(ms));
+            assert_eq!(urgent, expected_urgent, "class={class} ms={ms}");
+            let expected_prio = if expected_urgent {
+                THREAD_PRIORITY_ABOVE_NORMAL
+            } else {
+                THREAD_PRIORITY_BELOW_NORMAL
+            };
+            assert_eq!(urgent_priority_for_worker(true, 0, urgent), expected_prio);
+            assert_eq!(
+                urgent_priority_for_worker(true, 1, urgent),
+                THREAD_PRIORITY_BELOW_NORMAL
+            );
+            assert_eq!(
+                urgent_priority_for_worker(true, 3, urgent),
+                THREAD_PRIORITY_BELOW_NORMAL
+            );
+            assert_eq!(
+                urgent_priority_for_worker(false, 0, urgent),
+                THREAD_PRIORITY_BELOW_NORMAL
+            );
+        }
+    }
+
+    #[test]
+    fn resource_exhaustion_1450_retries_bounded_and_resumes_at_unread_suffix() {
+        let pressure = 0x8007_05aa_u32 as i32;
+        let denied = 0x8007_0005_u32 as i32;
+
+        // Recovers within 4 attempts and resumes from the unread suffix.
+        let mut out = [0u8; 4];
+        let mut calls = 0usize;
+        let mut backoffs = Vec::new();
+        let result = read_exact_with(
+            &mut out,
+            17,
+            true,
+            |buf, at| {
+                calls += 1;
+                match calls {
+                    1 => {
+                        assert_eq!(at, 17);
+                        buf[..2].copy_from_slice(b"ab");
+                        Ok(2)
+                    }
+                    2 | 3 => {
+                        assert_eq!(at, 19);
+                        Err(std::io::Error::from_raw_os_error(1450))
+                    }
+                    4 => {
+                        assert_eq!(at, 19);
+                        buf.copy_from_slice(b"cd");
+                        Ok(2)
+                    }
+                    _ => unreachable!(),
+                }
+            },
+            |attempt| backoffs.push(attempt),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(&out, b"abcd");
+        assert_eq!(backoffs, [1, 2]);
+
+        // Stops at 4 consecutive 1450 failures (3 backoffs).
+        let mut out = [0u8; 4];
+        let mut attempts = 0usize;
+        let mut backoffs = Vec::new();
+        let result = read_exact_with(
+            &mut out,
+            0,
+            true,
+            |_, _| {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(1450))
+            },
+            |attempt| backoffs.push(attempt),
+        );
+        assert_eq!(result, Err(pressure));
+        assert_eq!(attempts, RESOURCE_RETRY_ATTEMPTS);
+        assert_eq!(backoffs, [1, 2, 3]);
+
+        // Disabled retry or non-1450 errors fail immediately without backoff.
+        let mut out = [0u8; 4];
+        let mut backoffs = Vec::new();
+        let disabled = read_exact_with(
+            &mut out,
+            0,
+            false,
+            |_, _| Err(std::io::Error::from_raw_os_error(1450)),
+            |attempt| backoffs.push(attempt),
+        );
+        assert_eq!(disabled, Err(pressure));
+        assert!(backoffs.is_empty());
+
+        let other = read_exact_with(
+            &mut out,
+            0,
+            true,
+            |_, _| Err(std::io::Error::from_raw_os_error(5)),
+            |attempt| backoffs.push(attempt),
+        );
+        assert_eq!(other, Err(denied));
+        assert!(backoffs.is_empty());
     }
 }
