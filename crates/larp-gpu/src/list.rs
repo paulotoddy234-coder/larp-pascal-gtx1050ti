@@ -235,9 +235,19 @@ fn host_list_raw<'a>(this: This) -> Option<&'a crate::host::HostList> {
 }
 
 /// The host list behind a title list, if there is a host GPU. Flushes any
-/// pending emulated mesh batch so subsequent barriers, copies, clears,
-/// queries, or non-mesh draws observe exact command order.
+/// pending emulated mesh batch and buffered enhanced barriers so subsequent
+/// copies, clears, queries, or non-mesh draws observe exact command order.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let list = host_list_raw(this)?;
+    list.flush_mesh_emu();
+    list.flush_barriers();
+    Some(list)
+}
+
+/// The host list behind a title list for enhanced barrier entry points: flushes
+/// any pending emulated mesh batch while keeping buffered enhanced barriers open
+/// so consecutive barrier calls can coalesce (`LARP_COALESCE_MIXED_BARRIERS=1`).
+fn host_list_for_barrier<'a>(this: This) -> Option<&'a crate::host::HostList> {
     let list = host_list_raw(this)?;
     list.flush_mesh_emu();
     Some(list)
@@ -276,6 +286,8 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
+    host.flush_mesh_emu();
+    host.flush_barriers();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(host, &mut state))
 }
@@ -360,6 +372,37 @@ fn fresh_list() -> Option<crate::host::HostList> {
             list.mark_title();
             Some(list)
         }),
+    }
+}
+
+fn parse_lazy_spare_list(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// Strictly opt-in (`LARP_LAZY_SPARE_LIST=1`): detach takes `list.host` without
+/// eagerly allocating a replacement `spare_list()` until `reset()` (or a repeat
+/// submission without reset).
+fn lazy_spare_list_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_lazy_spare_list(std::env::var("LARP_LAZY_SPARE_LIST").ok().as_deref());
+        if on {
+            tracing::info!(
+                "command lists: lazy spare_list recycling enabled (LARP_LAZY_SPARE_LIST=1)"
+            );
+        }
+        on
+    })
+}
+
+fn take_host_lazy(
+    list: &mut List,
+    make_spare: impl FnOnce() -> Option<crate::host::HostList>,
+) -> Option<crate::host::HostList> {
+    if list.taken.load(std::sync::atomic::Ordering::Relaxed) {
+        make_spare()
+    } else {
+        list.host.take()
     }
 }
 
@@ -724,13 +767,17 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = (if lazy_spare_list_enabled() {
+            take_host_lazy(list, spare_list)
+        } else {
+            let Some(fresh) = spare_list() else {
+                continue;
+            };
+            list.host.replace(fresh)
+        }) else {
             continue;
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
@@ -819,13 +866,17 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = (if lazy_spare_list_enabled() {
+            take_host_lazy(list, spare_list)
+        } else {
+            let Some(fresh) = spare_list() else {
+                continue;
+            };
+            list.host.replace(fresh)
+        }) else {
             continue;
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
@@ -1008,6 +1059,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        if lazy_spare_list_enabled() && list.host.is_none() {
+            list.host = spare_list();
+        }
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1061,6 +1115,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             }
             if crate::resource::host_side(b.first).is_some() {
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
+                list.flush_mesh_emu();
                 crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
             }
             None
@@ -1129,6 +1184,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         if !host.is_empty() {
             list.flush_mesh_emu();
+            list.flush_barriers();
             list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
@@ -2067,7 +2123,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    if let Some(list) = host_list(this) {
+    if let Some(list) = host_list_for_barrier(this) {
         #[cfg(feature = "diagnostics")]
         crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
         crate::barriers::sync_wait(list);
@@ -2636,7 +2692,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
     if count > 0
-        && let Some(list) = host_list(this)
+        && let Some(list) = host_list_for_barrier(this)
     {
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
@@ -3243,5 +3299,49 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+
+    #[test]
+    fn lazy_spare_list_flag_is_strictly_opt_in() {
+        assert!(!parse_lazy_spare_list(None));
+        assert!(!parse_lazy_spare_list(Some("")));
+        assert!(!parse_lazy_spare_list(Some("0")));
+        assert!(!parse_lazy_spare_list(Some("true")));
+        assert!(parse_lazy_spare_list(Some("1")));
+        assert!(parse_lazy_spare_list(Some(" 1 ")));
+    }
+
+    #[test]
+    fn lazy_detach_leaves_host_none_and_only_repeats_request_spares() {
+        let (initial, _log0) = mock_host_list();
+        let initial_id = initial.id();
+        let mut list = test_list(initial);
+
+        // First detach takes the list's host without invoking `make_spare`.
+        let first = take_host_lazy(&mut list, || panic!("first detach must not allocate a spare"))
+            .expect("initial host");
+        assert_eq!(first.id(), initial_id);
+        assert!(list.host.is_none());
+        taking(&list, &first);
+        assert!(list.taken.load(std::sync::atomic::Ordering::Relaxed));
+
+        // Second detach without reset (repeat submission) requests a fresh spare.
+        assert!(take_host_lazy(&mut list, || None).is_none());
+        let (spare, _log1) = mock_host_list();
+        let spare_id = spare.id();
+        let mut spare_opt = Some(spare);
+        let repeat = take_host_lazy(&mut list, || spare_opt.take()).expect("repeat spare");
+        assert_eq!(repeat.id(), spare_id);
+        assert!(list.host.is_none());
+
+        // Reset restores a host list and clears `taken` so the next detach is lazy again.
+        let (reacquired, _log2) = mock_host_list();
+        let reacquired_id = reacquired.id();
+        list.host = Some(reacquired);
+        list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
+        let after_reset = take_host_lazy(&mut list, || panic!("post-reset detach must be lazy"))
+            .expect("reacquired host");
+        assert_eq!(after_reset.id(), reacquired_id);
+        assert!(list.host.is_none());
     }
 }

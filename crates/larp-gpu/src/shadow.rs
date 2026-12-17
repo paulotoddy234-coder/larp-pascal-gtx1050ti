@@ -2198,10 +2198,7 @@ impl Shadow {
         // committed buffer is.
         let mut slab = None;
         let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
-            let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+            let (buffer, placed) = crate::ownedslab::owned_buffer(size)?;
             slab = Some(placed);
             Some(buffer)
         });

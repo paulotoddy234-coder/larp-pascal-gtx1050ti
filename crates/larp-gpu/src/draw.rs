@@ -2766,6 +2766,7 @@ impl State {
             return;
         }
         list.flush_mesh_emu();
+        list.flush_barriers();
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -5417,6 +5418,7 @@ impl State {
             }
         }
         list.flush_mesh_emu();
+        list.flush_barriers();
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
@@ -5783,6 +5785,7 @@ impl State {
         if total == 0 {
             return true;
         }
+        list.flush_barriers();
         self.sync_mesh_emu_flush(list);
         let cap = bufs.group_cap_for(&emu.info);
         if cap == 0 {
@@ -5996,6 +5999,7 @@ impl State {
         if max == 0 {
             return true;
         }
+        list.flush_barriers();
         if stride < 4
             || stride % 4 != 0
             || arguments % 4 != 0
@@ -8187,6 +8191,7 @@ impl State {
             }
         }
         list.flush_mesh_emu();
+        list.flush_barriers();
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()

@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+const RUNTIME_ONLY: &[&str] = &[
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -64,6 +64,13 @@ const RUNTIME_ONLY: [&str; 15] = [
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    "LARP_COPY_SLAB_REUSE",
+    "LARP_GEOMETRY_TILE_HEAPS",
+    "LARP_SPARSE_PRESSURE_UNMAP",
+    "LARP_BIND_SPARE_TRIM",
+    "LARP_PAGER_YIELD_TIER",
+    "LARP_LAZY_SPARE_LIST",
+    "LARP_COALESCE_MIXED_BARRIERS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -632,7 +639,17 @@ mod tests {
     fn changing_tracy_settings_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10")] {
+        for (key, value) in [
+            ("LARP_TRACY_FINE", "1"),
+            ("LARP_TRACY_WAIT", "10"),
+            ("LARP_COPY_SLAB_REUSE", "1"),
+            ("LARP_GEOMETRY_TILE_HEAPS", "1"),
+            ("LARP_SPARSE_PRESSURE_UNMAP", "1"),
+            ("LARP_BIND_SPARE_TRIM", "1"),
+            ("LARP_PAGER_YIELD_TIER", "1"),
+            ("LARP_LAZY_SPARE_LIST", "1"),
+            ("LARP_COALESCE_MIXED_BARRIERS", "1"),
+        ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())

@@ -127,6 +127,11 @@ impl Figures {
     pub(crate) fn reserve(&self) -> u64 {
         (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
+
+    /// Whether the card's reported use currently exceeds its active budget.
+    pub(crate) fn over_budget(&self) -> bool {
+        self.budget != 0 && self.used > self.budget
+    }
 }
 
 /// The least margin between the budget and the target.
@@ -184,6 +189,12 @@ fn look() -> (Option<Figures>, u64) {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+/// Whether the active card budget is under 8 GiB (a tight-VRAM GPU such as
+/// 4–6 GiB cards or low `--card-budget` caps).
+pub(crate) fn tight_budget() -> bool {
+    figures().is_some_and(|f| f.budget != 0 && f.budget < (8 << 30))
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -374,7 +385,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_pack_copies;
+    use super::{Figures, parse_pack_copies};
 
     #[test]
     fn pack_copies_is_strictly_opt_in() {
@@ -385,5 +396,12 @@ mod tests {
         assert!(!parse_pack_copies(Some("on")));
         assert!(!parse_pack_copies(Some(" 1")));
         assert!(parse_pack_copies(Some("1")));
+    }
+
+    #[test]
+    fn figures_over_budget_requires_nonzero_budget_and_excess_use() {
+        assert!(!Figures { budget: 0, system: 0, used: 1024 }.over_budget());
+        assert!(!Figures { budget: 4 << 30, system: 4 << 30, used: 4 << 30 }.over_budget());
+        assert!(Figures { budget: 4 << 30, system: 4 << 30, used: (4 << 30) + 1 }.over_budget());
     }
 }

@@ -655,6 +655,7 @@ pub(crate) fn record_from(
         Mode::Cas => "layer: AMD CAS sharpening (HDR-safe)",
     };
     crate::cardzones::own(list, zone_name);
+    list.flush_barriers();
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("{} sharpening (ours): zero-copy sharpen into output", mode.label()));
     let l = &list.list;
@@ -717,6 +718,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     // so keep `src` strictly on legacy transitions to avoid mixing barrier models.
     let [out_to_src, out_back] =
         crate::barriers::around(out_res, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
+    list.flush_barriers();
     // SAFETY: an open list, two live textures of identical format and size.
     unsafe {
         crate::barriers::record_textures(&list.list, &[out_to_src]);

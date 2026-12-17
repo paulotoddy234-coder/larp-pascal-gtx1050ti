@@ -78,6 +78,63 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+const NORMAL_IDLE_US: u64 = IDLE_US;
+const PRESSURE_IDLE_US: u64 = 500_000;
+
+fn parse_pressure_unmap(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// Strictly opt-in (`LARP_SPARSE_PRESSURE_UNMAP=1`): shorten sparse chunk idle
+/// unmap delay from 2.0 s to 0.5 s when VRAM use exceeds budget, and avoid
+/// locking `SPARSE` on calm idle-only submissions before expiry.
+fn pressure_unmap_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_pressure_unmap(std::env::var("LARP_SPARSE_PRESSURE_UNMAP").ok().as_deref());
+        if on {
+            tracing::info!(
+                normal_ms = NORMAL_IDLE_US / 1000,
+                pressure_ms = PRESSURE_IDLE_US / 1000,
+                "sparse buffers: over-budget 0.5s idle unmap enabled (LARP_SPARSE_PRESSURE_UNMAP=1)"
+            );
+        }
+        on
+    })
+}
+
+fn idle_timeout_for(over_budget: impl FnOnce() -> bool) -> u64 {
+    if over_budget() { PRESSURE_IDLE_US } else { NORMAL_IDLE_US }
+}
+
+fn idle_timeout_us() -> u64 {
+    idle_timeout_for(|| {
+        // Avoid taking the card figures lock on every calm submission.
+        // Expire the hint after 50 ms even if frames stop.
+        thread_local! {
+            static CALM: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+        }
+        let frame = crate::frame::current();
+        let now = crate::host::now_us();
+        if CALM.get().is_some_and(|(last, until)| frame == last && now < until) {
+            return false;
+        }
+        let over = crate::cardmem::figures().is_some_and(|f| f.over_budget());
+        if !over {
+            CALM.set(Some((frame, now.saturating_add(50_000))));
+        }
+        over
+    })
+}
+
+/// Last idle start eligible this submission. Sample pressure only once
+/// the oldest chunk could expire, before taking the registry lock.
+fn idle_cutoff(now: u64, oldest: u64, timeout: impl FnOnce() -> u64) -> Option<u64> {
+    if now.saturating_sub(oldest) < PRESSURE_IDLE_US {
+        return None;
+    }
+    now.checked_sub(timeout()).filter(|&cutoff| oldest <= cutoff)
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -181,6 +238,14 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 
 /// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
 static PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether [`send`] has non-idle work (`to_map` or `dead`): set under
+/// [`SPARSE`]'s lock, read without it.
+static URGENT: AtomicBool = AtomicBool::new(false);
+
+/// Start of the oldest idle interval (`u64::MAX` when empty). Keeping the
+/// start lets pressure changes advance or postpone an existing wake.
+static NEXT_IDLE_US: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
@@ -386,6 +451,7 @@ impl Sparse {
             }
         }
         if !r.to_map.is_empty() {
+            URGENT.store(true, Ordering::Release);
             PENDING.store(true, Ordering::Release);
         }
         Some(Span { sparse: self.clone(), first, last })
@@ -411,6 +477,7 @@ impl Drop for Sparse {
             } else {
                 entry.dead = true;
                 r.dead.push(self.id);
+                URGENT.store(true, Ordering::Release);
                 PENDING.store(true, Ordering::Release);
                 None
             }
@@ -451,6 +518,9 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         if k.mapped {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
+            if idle.len() == 1 {
+                NEXT_IDLE_US.store(now, Ordering::Release);
+            }
             PENDING.store(true, Ordering::Release);
         } else {
             entry.chunks.remove(&c);
@@ -499,10 +569,24 @@ fn unmap_budget() -> Option<usize> {
 /// that ended, mapped to NULL, its piece going back once this submission has finished (and an
 /// ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
-    if !PENDING.load(Ordering::Acquire) {
-        return;
-    }
-    let now = crate::host::now_us();
+    let cutoff = if pressure_unmap_enabled() {
+        let urgent = URGENT.load(Ordering::Acquire);
+        let oldest = NEXT_IDLE_US.load(Ordering::Acquire);
+        if !urgent && oldest == u64::MAX {
+            return;
+        }
+        let now = crate::host::now_us();
+        let cutoff = idle_cutoff(now, oldest, idle_timeout_us);
+        if !urgent && cutoff.is_none() {
+            return;
+        }
+        cutoff
+    } else {
+        if !PENDING.load(Ordering::Acquire) {
+            return;
+        }
+        crate::host::now_us().checked_sub(IDLE_US)
+    };
     let idle_unmap_limit = unmap_budget();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
@@ -532,7 +616,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         let mut idle_unmapped = 0usize;
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if cutoff.is_none_or(|last| at > last) {
                 break;
             }
             if idle_unmap_limit.is_some_and(|limit| idle_unmapped >= limit) {
@@ -567,7 +651,10 @@ pub(crate) fn send(host: &crate::host::Host) {
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource);
         }
-        PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
+        let has_urgent = !to_map.is_empty() || !dead.is_empty();
+        URGENT.store(has_urgent, Ordering::Release);
+        NEXT_IDLE_US.store(idle.front().map_or(u64::MAX, |&(at, _, _)| at), Ordering::Release);
+        PENDING.store(has_urgent || !idle.is_empty(), Ordering::Release);
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
@@ -707,5 +794,29 @@ mod span_tests {
         assert_eq!(parse_unmap_budget(Some("abc")), None);
         assert_eq!(parse_unmap_budget(Some(" 4 ")), Some(4));
         assert_eq!(parse_unmap_budget(Some("16")), Some(16));
+    }
+
+    #[test]
+    fn sparse_pressure_unmap_is_strictly_opt_in_and_shortens_under_over_budget() {
+        use super::{idle_cutoff, idle_timeout_for, parse_pressure_unmap};
+        assert!(!parse_pressure_unmap(None));
+        assert!(!parse_pressure_unmap(Some("")));
+        assert!(!parse_pressure_unmap(Some("0")));
+        assert!(!parse_pressure_unmap(Some("true")));
+        assert!(parse_pressure_unmap(Some("1")));
+        assert!(parse_pressure_unmap(Some(" 1 ")));
+
+        assert_eq!(idle_timeout_for(|| false), 2_000_000);
+        assert_eq!(idle_timeout_for(|| true), 500_000);
+
+        let at = 100;
+        assert_eq!(idle_cutoff(at + 499_999, at, || unreachable!()), None);
+        assert_eq!(idle_cutoff(at + 2_000_000, u64::MAX, || unreachable!()), None);
+        let cutoff = |age, over| idle_cutoff(at + age, at, || idle_timeout_for(|| over));
+        assert_eq!(cutoff(500_000, false), None);
+        assert_eq!(cutoff(500_000, true), Some(at));
+        assert_eq!(cutoff(1_999_999, false), None);
+        assert_eq!(cutoff(2_000_000, false), Some(at));
+        assert_eq!(cutoff(2_000_000, true), Some(at + 1_500_000));
     }
 }

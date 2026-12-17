@@ -475,6 +475,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             if let Some((ref src, _, _)) = sharpen_src {
                 list.keep(src);
             }
+            // Flush any queued enhanced barriers (including pre-dispatch
+            // title_transition calls above) before FidelityFX records onto list.
+            list.flush_barriers();
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
             result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
@@ -506,6 +509,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
+        list.flush_barriers();
         let Some(result) = result else { return };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);

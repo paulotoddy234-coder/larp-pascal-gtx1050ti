@@ -169,6 +169,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         return;
     };
     let Some(copy) = hudless_texture(texture, id) else { return };
+    list.flush_barriers();
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.

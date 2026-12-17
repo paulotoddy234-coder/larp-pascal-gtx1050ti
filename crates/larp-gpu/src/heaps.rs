@@ -70,6 +70,34 @@ fn piece_len(size: u64) -> Option<u64> {
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
+/// The sparse chunk size used by `crate::pieces`.
+const GEOMETRY_CHUNK: u64 = crate::pieces::CHUNK;
+
+fn parse_geometry_tile_heaps(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// Strictly opt-in (`LARP_GEOMETRY_TILE_HEAPS=1`): isolate 4 MiB streamed
+/// geometry tile chunks into dedicated card heaps apart from transient buffers.
+fn geometry_tile_heaps_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_geometry_tile_heaps(std::env::var("LARP_GEOMETRY_TILE_HEAPS").ok().as_deref());
+        if on {
+            let tight = crate::cardmem::tight_budget() || card_heap_bytes() <= (32 << 20);
+            tracing::info!(
+                heap_mb = geometry_heap_size(tight) >> 20,
+                "heaps: dedicated streamed geometry tile heaps enabled (LARP_GEOMETRY_TILE_HEAPS=1)"
+            );
+        }
+        on
+    })
+}
+
+fn geometry_heap_size(tight: bool) -> u64 {
+    GEOMETRY_CHUNK * if tight { 4 } else { 8 }
+}
+
 /// Minimum heap size selectable via `LARP_CARD_HEAP_MB` / `LARP_PC_HEAP_MB`
 /// (fits a 4 MiB `crate::sparse` geometry chunk).
 const HEAP_MIN_MB: u64 = 4;
@@ -128,7 +156,13 @@ fn pc_heap_bytes() -> u64 {
 }
 
 fn heap_bytes(kind: Kind) -> u64 {
-    if kind == Kind::Card { card_heap_bytes() } else { pc_heap_bytes() }
+    match kind {
+        Kind::Card => card_heap_bytes(),
+        Kind::CardGeometryTiles => {
+            geometry_heap_size(crate::cardmem::tight_budget() || card_heap_bytes() <= (32 << 20))
+        }
+        Kind::Upload | Kind::ReadBack | Kind::Shared => pc_heap_bytes(),
+    }
 }
 
 pub(crate) fn most_bytes_for(heap_size: u64) -> u64 {
@@ -140,7 +174,7 @@ fn most_bytes(kind: Kind) -> u64 {
 }
 
 /// Where a buffer's memory is and how it is reached.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum Kind {
     /// The card's memory; shaders may write it.
@@ -152,12 +186,23 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// Streamed geometry tile chunks (`LARP_GEOMETRY_TILE_HEAPS=1`), kept
+    /// apart from transient frame buffer heaps.
+    CardGeometryTiles = 4,
 }
 
+/// How many [`Kind`]s there are.
+const KINDS: usize = 5;
+
 impl Kind {
+    /// Whether its heaps are in the card's own memory.
+    fn on_card(self) -> bool {
+        matches!(self, Kind::Card | Kind::CardGeometryTiles)
+    }
+
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        if self.on_card() { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
     }
 }
 
@@ -245,7 +290,8 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
+static POOLS: Mutex<[Pool; KINDS]> = Mutex::new([
+    Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
@@ -256,7 +302,7 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -302,7 +348,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_size,
         Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::CardGeometryTiles => {
+                D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+            }
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -335,7 +383,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::residency::set_heap(
         device,
         &heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+        if kind.on_card() { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let made = Heap {
@@ -359,7 +407,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
-fn give(kind: usize, heap: usize, at: u64, len: u64) {
+fn give(kind: Kind, heap: usize, at: u64, len: u64) {
     put_back(kind, heap, at, len);
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
@@ -367,10 +415,10 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
-fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
+fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
     let released = {
         let mut pools = pools();
-        let pool = &mut pools[kind];
+        let pool = &mut pools[kind as usize];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
@@ -382,8 +430,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     };
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, h.size);
+        crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -445,7 +492,7 @@ impl Piece {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
             crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
-            give(piece.kind as usize, piece.heap, piece.at, piece.len);
+            give(piece.kind, piece.heap, piece.at, piece.len);
         }
         left
     }
@@ -481,7 +528,7 @@ pub(crate) fn buffer(
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
-        give(kind as usize, number, at, len);
+        give(kind, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -557,7 +604,17 @@ impl Tiles {
 impl Drop for Tiles {
     fn drop(&mut self) {
         crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
-        put_back(self.kind as usize, self.number, self.at, self.len);
+        put_back(self.kind, self.number, self.at, self.len);
+    }
+}
+
+/// Routes 4 MiB streamed geometry chunks to [`Kind::CardGeometryTiles`] when
+/// `LARP_GEOMETRY_TILE_HEAPS=1` is enabled; otherwise preserves `kind`.
+fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64, enabled: bool) -> Kind {
+    if enabled && kind == Kind::Card && matches!(pool, crate::hostmem::Pool::Geometry) && len == GEOMETRY_CHUNK {
+        Kind::CardGeometryTiles
+    } else {
+        kind
     }
 }
 
@@ -565,6 +622,7 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
+    let kind = fixed_kind(kind, pool, len, geometry_tile_heaps_enabled());
     if len == 0 || !len.is_multiple_of(STEP) || len > most_bytes(kind) {
         return None;
     }
@@ -637,5 +695,33 @@ mod tests {
         free.give_back(at, len);
         assert!(free.empty(HEAP));
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &HEAP)]);
+    }
+
+    #[test]
+    fn geometry_tile_heaps_opt_in_routing_and_sizing() {
+        use crate::hostmem::Pool::{Copies, Geometry, RayTracing};
+        assert!(!parse_geometry_tile_heaps(None));
+        assert!(!parse_geometry_tile_heaps(Some("")));
+        assert!(!parse_geometry_tile_heaps(Some("0")));
+        assert!(!parse_geometry_tile_heaps(Some("true")));
+        assert!(parse_geometry_tile_heaps(Some("1")));
+        assert!(parse_geometry_tile_heaps(Some(" 1 ")));
+
+        // Default OFF leaves streamed geometry chunks on Kind::Card.
+        assert_eq!(fixed_kind(Kind::Card, Geometry, GEOMETRY_CHUNK, false), Kind::Card);
+
+        // Opt-in ON routes only 4 MiB card Geometry tiles to Kind::CardGeometryTiles.
+        let kind = fixed_kind(Kind::Card, Geometry, GEOMETRY_CHUNK, true);
+        assert_eq!(kind, Kind::CardGeometryTiles);
+        assert!(kind.on_card());
+        assert!(matches!(kind.place(), crate::hostmem::Place::Card));
+        assert_eq!(geometry_heap_size(true), 16 << 20);
+        assert_eq!(geometry_heap_size(false), 32 << 20);
+        assert_eq!(fixed_kind(Kind::Upload, Geometry, GEOMETRY_CHUNK, true), Kind::Upload);
+        assert_eq!(fixed_kind(Kind::Card, RayTracing, GEOMETRY_CHUNK, true), Kind::Card);
+        assert_eq!(fixed_kind(Kind::Card, Copies, GEOMETRY_CHUNK, true), Kind::Card);
+        for size in [GEOMETRY_CHUNK - STEP, GEOMETRY_CHUNK + STEP] {
+            assert_eq!(fixed_kind(Kind::Card, Geometry, size, true), Kind::Card);
+        }
     }
 }

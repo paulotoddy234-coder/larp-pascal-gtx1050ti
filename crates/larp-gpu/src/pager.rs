@@ -832,9 +832,31 @@ pub fn pager_backoff_enabled() -> bool {
     })
 }
 
+fn parse_pager_yield_tier(val: Option<&str>) -> bool {
+    val.is_some_and(|v| v.trim() == "1")
+}
+
+/// Whether tiered `alloc_map` refusal backoff (`Spin` -> `Yield` -> `Sleep`)
+/// is enabled (`LARP_PAGER_YIELD_TIER=1`, off by default).
+pub fn pager_yield_tier_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_pager_yield_tier(std::env::var("LARP_PAGER_YIELD_TIER").ok().as_deref());
+        if on {
+            tracing::info!(
+                spin_threshold = REFUSAL_SPIN_THRESHOLD,
+                yield_threshold = REFUSAL_YIELD_THRESHOLD,
+                "streamed memory: tiered pager refusal backoff enabled (LARP_PAGER_YIELD_TIER=1)"
+            );
+        }
+        on
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     static FORCE_PAGER_BACKOFF: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static FORCE_PAGER_YIELD_TIER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -850,12 +872,33 @@ fn with_pager_backoff<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+#[cfg(test)]
+fn with_pager_yield_tier<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_PAGER_YIELD_TIER.with(|c| c.set(self.0));
+        }
+    }
+    let prev = FORCE_PAGER_YIELD_TIER.with(|c| c.replace(Some(enabled)));
+    let _reset = Reset(prev);
+    f()
+}
+
 fn pager_backoff_active() -> bool {
     #[cfg(test)]
     if let Some(v) = FORCE_PAGER_BACKOFF.with(|c| c.get()) {
         return v;
     }
     pager_backoff_enabled()
+}
+
+fn pager_yield_tier_active() -> bool {
+    #[cfg(test)]
+    if let Some(v) = FORCE_PAGER_YIELD_TIER.with(|c| c.get()) {
+        return v;
+    }
+    pager_yield_tier_enabled()
 }
 
 /// Maximum contiguous slot run that can fit inside an already-charged small
@@ -1006,7 +1049,23 @@ impl RefusalKind {
 }
 
 const REFUSAL_SPIN_THRESHOLD: u32 = 16;
+const REFUSAL_YIELD_THRESHOLD: u32 = 64;
 const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
+
+#[derive(Debug, PartialEq, Eq)]
+enum RefusalBackoff {
+    Spin,
+    Yield,
+    Sleep(Duration),
+}
+
+fn refusal_backoff(streak: u32) -> RefusalBackoff {
+    match streak {
+        ..=REFUSAL_SPIN_THRESHOLD => RefusalBackoff::Spin,
+        ..=REFUSAL_YIELD_THRESHOLD => RefusalBackoff::Yield,
+        _ => RefusalBackoff::Sleep(REFUSAL_BACKOFF),
+    }
+}
 
 fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
     if freed_budget {
@@ -1057,6 +1116,24 @@ impl Drop for WaiterGuard<'_> {
     }
 }
 
+/// Count consecutive refusals of `kind` against this thread's streak at `epoch`.
+fn note_refusal(kind: RefusalKind, epoch: u64) -> u32 {
+    let idx = kind.spin_index();
+    let streak = REFUSAL_SPIN.with(|cell| {
+        let mut spins = cell.borrow_mut();
+        let spin = &mut spins[idx];
+        if spin.streak == 0 || spin.epoch != epoch {
+            spin.epoch = epoch;
+            spin.streak = 1;
+        } else {
+            spin.streak = spin.streak.saturating_add(1);
+        }
+        spin.streak
+    });
+    REFUSAL_SPIN_ACTIVE.set(true);
+    streak
+}
+
 /// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
 /// the pool budget or arena room is exhausted. Must be called AFTER dropping
 /// [`Locked`] and [`state()`].
@@ -1065,24 +1142,9 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
         return;
     }
     let epoch = kind.epoch();
-    let idx = kind.spin_index();
-    let should_wait = REFUSAL_SPIN.with(|cell| {
-        let mut spins = cell.borrow_mut();
-        let spin = &mut spins[idx];
-        if spin.streak == 0 || spin.epoch != epoch {
-            spin.epoch = epoch;
-            spin.streak = 1;
-            false
-        } else {
-            spin.streak = spin.streak.saturating_add(1);
-            spin.streak > REFUSAL_SPIN_THRESHOLD
-        }
-    });
-    REFUSAL_SPIN_ACTIVE.set(true);
-    if !should_wait {
-        return;
+    if note_refusal(kind, epoch) > REFUSAL_SPIN_THRESHOLD {
+        kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
     }
-    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
 }
 
 fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
@@ -1091,6 +1153,18 @@ fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
 
 fn backoff_refusal(kind: RefusalKind) {
     backoff_refusal_with(kind, REFUSAL_BACKOFF);
+}
+
+/// Opt-in tiered refusal backoff (`LARP_PAGER_YIELD_TIER=1`): short spin burst,
+/// cooperative yield tier, then bounded 1 ms condvar wait on sustained pressure.
+/// Both locks are already released.
+fn backoff_refusal_tiered(kind: RefusalKind) {
+    let epoch = kind.epoch();
+    match refusal_backoff(note_refusal(kind, epoch)) {
+        RefusalBackoff::Spin => {}
+        RefusalBackoff::Yield => std::thread::yield_now(),
+        RefusalBackoff::Sleep(delay) => kind.wait_timeout_with_hook(epoch, delay, || {}),
+    }
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
@@ -1118,7 +1192,9 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             true
         }
         Err(kind) => {
-            if pager_backoff_active() {
+            if pager_yield_tier_active() {
+                backoff_refusal_tiered(kind);
+            } else if pager_backoff_active() {
                 backoff_refusal(kind);
             }
             false
@@ -2136,6 +2212,61 @@ mod tests {
             assert_eq!(TEST_USED.load(Relaxed), 0);
             assert_all_waiters_zero();
             assert_eq!(BREACHES.load(Relaxed), breaches_before);
+        });
+    }
+
+    #[test]
+    fn pager_yield_tier_parser_is_strictly_opt_in() {
+        assert!(!parse_pager_yield_tier(None));
+        assert!(!parse_pager_yield_tier(Some("")));
+        assert!(!parse_pager_yield_tier(Some("0")));
+        assert!(!parse_pager_yield_tier(Some("true")));
+        assert!(!parse_pager_yield_tier(Some("on")));
+        assert!(parse_pager_yield_tier(Some("1")));
+        assert!(parse_pager_yield_tier(Some(" 1 ")));
+    }
+
+    #[test]
+    fn sustained_refusal_sleep_is_bounded() {
+        assert_eq!(refusal_backoff(0), RefusalBackoff::Spin);
+        assert_eq!(refusal_backoff(16), RefusalBackoff::Spin);
+        for count in [17, 64] {
+            assert_eq!(refusal_backoff(count), RefusalBackoff::Yield);
+        }
+        for count in [65, 100_000, u32::MAX] {
+            assert_eq!(refusal_backoff(count), RefusalBackoff::Sleep(Duration::from_millis(1)));
+        }
+
+        reset_refusal_spin();
+        let kind = RefusalKind::CpuSlots(2);
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            assert_eq!(refusal_backoff(note_refusal(kind, 4)), RefusalBackoff::Spin);
+        }
+        assert_eq!(refusal_backoff(note_refusal(kind, 4)), RefusalBackoff::Yield);
+        assert_eq!(note_refusal(kind, 5), 1);
+        reset_refusal_spin();
+    }
+
+    #[test]
+    fn yield_tier_active_does_not_park_during_yield_window() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        with_pager_yield_tier(true, || {
+            let _arena = TestArena::open(2, PAGE as u64);
+            let mut full = single_virtual_map(PAGE as u64);
+            assert!(unsafe { alloc_map(full.as_mut_ptr()) });
+            let mut big = single_virtual_map(PAGE as u64);
+            reset_refusal_spin();
+            let started = std::time::Instant::now();
+            // 1..=16 spin, 17..=64 yield (no 1 ms sleep yet).
+            for _ in 0..REFUSAL_YIELD_THRESHOLD {
+                assert!(!unsafe { alloc_map(big.as_mut_ptr()) });
+            }
+            assert!(
+                started.elapsed() < Duration::from_millis(50),
+                "yield tier must not sleep before threshold 64"
+            );
+            unsafe { free_map(full.as_mut_ptr()) };
+            reset_refusal_spin();
         });
     }
 }

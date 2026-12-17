@@ -534,6 +534,9 @@ fn keep_copy(number: u64, (lease, list): Small) {
 /// is not yet signalled behind: signalled where the next host submission's
 /// queue goes behind them ([`Host::behind_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Reused copy-slab GPU zero-fills were sent on the copy queue and the
+/// graphics queue has not waited behind them yet (`LARP_COPY_SLAB_REUSE=1`).
+static SLAB_ZEROS_UNWAITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Since the last frame line: host submissions whose queue was to go behind
 /// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
@@ -1431,6 +1434,8 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::ownedslab::sweep();
+    trim_idle_bind_spares();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -3845,6 +3850,10 @@ pub(crate) struct HostList {
     /// Incremented each time `flush_mesh_emu` emits commands into `self.list`
     /// so `draw::State` knows its cached root signatures/PSOs/topology changed.
     mesh_emu_flush_gen: std::sync::atomic::AtomicU32,
+    /// Whether `pending_barriers` holds buffered enhanced barriers waiting to
+    /// be recorded onto `self.list7` (`LARP_COALESCE_MIXED_BARRIERS=1`).
+    barriers_pending: std::sync::atomic::AtomicBool,
+    pending_barriers: Mutex<crate::barriers::Batch>,
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -4586,34 +4595,198 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bo
     host.upload_buffer(Pool::Bind, size).map(|(buffer, data)| (buffer, data, false))
 }
 
+const PRESSURE_WINDOW: u64 = 45;
+const CALM_WINDOW: u64 = 120;
+const ALLOCATION_COOLDOWN: u64 = 90;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TrimPressure {
+    Calm,
+    Target,
+    OverBudget,
+}
+
+fn parse_bind_spare_trim(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// Strictly opt-in (`LARP_BIND_SPARE_TRIM=1`): periodically trim cold idle
+/// scratch chunks off-thread on a dedicated background worker.
+fn bind_spare_trim_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_bind_spare_trim(std::env::var("LARP_BIND_SPARE_TRIM").ok().as_deref());
+        if on {
+            tracing::info!(
+                "list scratch: idle bind spare trimming enabled (LARP_BIND_SPARE_TRIM=1)"
+            );
+        }
+        on
+    })
+}
+
 /// Things of some sizes that nothing holds now, kept for whoever next asks
-/// for one of the same size.
+/// for one of the same size (LIFO per bin so cold chunks collect at the front).
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    first: Vec<T>,
+    full: Vec<T>,
     bytes: u64,
+    unused: [usize; 2],
+    min_unused: [usize; 2],
+    prev_min: [usize; 2],
+    window_frame: u64,
+    last_alloc_frame: [u64; 2],
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0 }
+        Spare {
+            first: Vec::new(),
+            full: Vec::new(),
+            bytes: 0,
+            unused: [0; 2],
+            min_unused: [0; 2],
+            prev_min: [0; 2],
+            window_frame: 0,
+            last_alloc_frame: [0; 2],
+        }
     }
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        let (bin, idx) = match size {
+            SCRATCH_FIRST => (&mut self.first, 0),
+            SCRATCH_CHUNK => (&mut self.full, 1),
+            _ => return None,
+        };
+        let chunk = bin.pop()?;
         self.bytes -= size;
-        Some(self.kept.remove(at).0)
+        self.unused[idx] = bin.len();
+        self.min_unused[idx] = self.min_unused[idx].min(self.unused[idx]);
+        Some(chunk)
     }
 
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
     fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
+        let (bin, idx) = match size {
+            SCRATCH_FIRST => (&mut self.first, 0),
+            SCRATCH_CHUNK => (&mut self.full, 1),
+            _ => return Some(thing),
+        };
         if self.bytes + size > most {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size));
+        bin.push(thing);
+        self.unused[idx] = bin.len();
         None
+    }
+
+    fn trim_floor(level: TrimPressure, cap: u64) -> u64 {
+        if cap >= (32 << 20) {
+            if level == TrimPressure::OverBudget { 8 << 20 } else { 16 << 20 }
+        } else if level == TrimPressure::OverBudget {
+            (cap / 4).max(2 << 20).min(cap)
+        } else {
+            cap / 2
+        }
+    }
+
+    fn trim(&mut self, frame: u64, level: TrimPressure, cap: u64) -> Vec<(T, u64)> {
+        let pressure = level != TrimPressure::Calm;
+        let window = if pressure { PRESSURE_WINDOW } else { CALM_WINDOW };
+        let mut removed = Vec::new();
+        if frame.saturating_sub(self.window_frame) < window {
+            return removed;
+        }
+        let floor = Self::trim_floor(level, cap);
+        let mut budget = self.bytes.saturating_sub(floor).min(4 * SCRATCH_CHUNK);
+        for (i, size) in [(1, SCRATCH_CHUNK), (0, SCRATCH_FIRST)] {
+            let ready = frame.saturating_sub(self.last_alloc_frame[i]) >= ALLOCATION_COOLDOWN;
+            let cold = self.prev_min[i].min(self.min_unused[i]);
+            let unused = if pressure && ready { self.min_unused[i] } else { cold };
+            let n = unused.saturating_sub(1).min((budget / size) as usize);
+            if n > 0 {
+                let bin = if i == 1 { &mut self.full } else { &mut self.first };
+                removed.extend(bin.drain(..n).map(|chunk| (chunk, size)));
+                self.unused[i] -= n;
+                self.min_unused[i] -= n;
+                let bytes = n as u64 * size;
+                self.bytes -= bytes;
+                budget -= bytes;
+            }
+        }
+        self.prev_min = self.min_unused;
+        self.min_unused = self.unused;
+        self.window_frame = frame;
+        removed
+    }
+}
+
+fn trim_scratch<T>(
+    spare: &Mutex<Spare<T>>,
+    alive: &[std::sync::atomic::AtomicU64; 8],
+    frame: u64,
+    pressure: TrimPressure,
+    cap: u64,
+) {
+    let removed = {
+        let mut pool = spare.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = pool.trim(frame, pressure, cap);
+        if !removed.is_empty() {
+            let count = removed.len() as u64;
+            let bytes: u64 = removed.iter().map(|(_, size)| *size).sum();
+            alive[1].fetch_sub(count, Ordering::Relaxed);
+            alive[2].fetch_sub(bytes, Ordering::Relaxed);
+            alive[3].fetch_sub(count, Ordering::Relaxed);
+            alive[4].fetch_sub(bytes, Ordering::Relaxed);
+        }
+        removed
+    };
+    // Dropped outside the pool lock on the dedicated worker thread.
+    drop(removed);
+}
+
+fn bind_trim_worker(
+    mut trim: impl FnMut(TrimPressure) + Send + 'static,
+) -> Option<std::sync::mpsc::SyncSender<TrimPressure>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("larp-bind-trim".into())
+        .spawn(move || {
+            while let Ok(pressure) = rx.recv() {
+                trim(pressure);
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
+fn trim_bind_on_worker(pressure: TrimPressure) {
+    let frame = crate::frame::current();
+    trim_scratch(&SPARE, &ALIVE, frame, pressure, scratch_spare_most());
+}
+
+fn trim_idle_bind_spares() {
+    if !bind_spare_trim_enabled() {
+        return;
+    }
+    static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let figures = crate::cardmem::figures();
+    let over = figures.is_some_and(|f| f.budget != 0 && f.used > f.target());
+    let pressure = if !PRESSURE.swap(over, Ordering::Relaxed) || !over {
+        TrimPressure::Calm
+    } else if figures.is_some_and(|f| f.over_budget()) {
+        TrimPressure::OverBudget
+    } else {
+        TrimPressure::Target
+    };
+    // Send only a pressure sample. If the worker is unavailable or busy,
+    // skip the sweep, never fall back to releasing COM objects on Submit.
+    static WORKER: OnceLock<Option<std::sync::mpsc::SyncSender<TrimPressure>>> = OnceLock::new();
+    if let Some(worker) = WORKER.get_or_init(|| bind_trim_worker(trim_bind_on_worker)) {
+        let _ = worker.try_send(pressure);
     }
 }
 
@@ -4622,8 +4795,15 @@ static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    if let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
-    {
+    let spare = {
+        let mut pool = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let chunk = pool.take(size);
+        if chunk.is_none() && matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) {
+            pool.last_alloc_frame[usize::from(size == SCRATCH_CHUNK)] = crate::frame::current();
+        }
+        chunk
+    };
+    if let Some(chunk) = spare {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
@@ -4670,6 +4850,197 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     // Freed outside the lock.
     drop(freed);
+}
+
+#[cfg(test)]
+mod scratch_pool_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn give_all<T>(pool: &mut Spare<T>, chunks: &mut Vec<(T, u64)>, cap: u64) {
+        let mut kept_out = Vec::new();
+        for (chunk, size) in chunks.drain(..) {
+            if let Some(rejected) = pool.give(chunk, size, cap) {
+                kept_out.push((rejected, size));
+            }
+        }
+        *chunks = kept_out;
+    }
+
+    #[test]
+    fn bind_spare_trim_flag_is_strictly_opt_in() {
+        assert!(!parse_bind_spare_trim(None));
+        assert!(!parse_bind_spare_trim(Some("")));
+        assert!(!parse_bind_spare_trim(Some("0")));
+        assert!(!parse_bind_spare_trim(Some("true")));
+        assert!(parse_bind_spare_trim(Some("1")));
+        assert!(parse_bind_spare_trim(Some(" 1 ")));
+    }
+
+    #[test]
+    fn pressure_trim_protects_recent_allocations_and_hot_chunks() {
+        let cap = 64 << 20;
+        let mut pool = Spare::<usize>::new();
+        give_all(&mut pool, &mut (0..10).map(|i| (i, SCRATCH_CHUNK)).collect(), cap);
+        pool.last_alloc_frame[1] = 100;
+        assert!(pool.trim(100, TrimPressure::Target, cap).is_empty());
+        assert!(pool.trim(145, TrimPressure::Target, cap).is_empty());
+        let mut hot: Vec<_> = (0..8).map(|_| (pool.take(SCRATCH_CHUNK).unwrap(), SCRATCH_CHUNK)).collect();
+        give_all(&mut pool, &mut hot, cap);
+        assert!(pool.trim(189, TrimPressure::Target, cap).is_empty());
+        assert_eq!(pool.trim(190, TrimPressure::Target, cap), [(0, SCRATCH_CHUNK)]);
+        assert_eq!(pool.bytes, 9 * SCRATCH_CHUNK);
+        assert!(pool.trim(191, TrimPressure::Target, cap).is_empty());
+    }
+
+    #[test]
+    fn pressure_trim_reclaims_two_window_cold_chunks_during_cooldown() {
+        let cap = 64 << 20;
+        let mut pool = Spare::<usize>::new();
+        give_all(&mut pool, &mut (0..10).map(|i| (i, SCRATCH_CHUNK)).collect(), cap);
+        pool.last_alloc_frame[1] = 100;
+        assert!(pool.trim(100, TrimPressure::Target, cap).is_empty());
+        assert!(pool.trim(145, TrimPressure::Target, cap).is_empty());
+        // Simulate a fresh allocation resetting the cooldown while 4 chunks
+        // stayed cold across two consecutive pressure windows.
+        let mut hot: Vec<_> = (0..6).map(|_| (pool.take(SCRATCH_CHUNK).unwrap(), SCRATCH_CHUNK)).collect();
+        give_all(&mut pool, &mut hot, cap);
+        pool.last_alloc_frame[1] = 185;
+        assert_eq!(
+            pool.trim(190, TrimPressure::Target, cap),
+            [(0, SCRATCH_CHUNK), (1, SCRATCH_CHUNK), (2, SCRATCH_CHUNK)]
+        );
+        assert_eq!(pool.bytes, 7 * SCRATCH_CHUNK);
+    }
+
+    #[test]
+    fn first_bin_miss_does_not_block_full_bin_trim() {
+        let cap = 64 << 20;
+        let mut pool = Spare::<usize>::new();
+        give_all(&mut pool, &mut (0..6).map(|i| (i, SCRATCH_CHUNK)).collect(), cap);
+        give_all(&mut pool, &mut (6..10).map(|i| (i, SCRATCH_FIRST)).collect(), cap);
+        assert!(pool.trim(45, TrimPressure::Target, cap).is_empty());
+        pool.last_alloc_frame[0] = 89;
+        assert_eq!(
+            pool.trim(90, TrimPressure::Target, cap),
+            [(0, SCRATCH_CHUNK), (1, SCRATCH_CHUNK)]
+        );
+        assert_eq!(pool.first, [6, 7, 8, 9]);
+        // Both bins cooling down. Only the two-window surplus can go.
+        pool.last_alloc_frame = [130, 130];
+        assert_eq!(
+            pool.trim(135, TrimPressure::Target, cap),
+            [(6, SCRATCH_FIRST), (7, SCRATCH_FIRST), (8, SCRATCH_FIRST)]
+        );
+        assert_eq!(pool.first, [9]);
+        assert_eq!(pool.full, [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn full_bin_miss_does_not_block_first_bin_trim() {
+        let cap = 64 << 20;
+        let mut pool = Spare::<usize>::new();
+        give_all(&mut pool, &mut (0..5).map(|i| (i, SCRATCH_CHUNK)).collect(), cap);
+        give_all(&mut pool, &mut (5..8).map(|i| (i, SCRATCH_FIRST)).collect(), cap);
+        assert!(pool.trim(45, TrimPressure::Target, cap).is_empty());
+        pool.last_alloc_frame[1] = 89;
+        assert_eq!(
+            pool.trim(90, TrimPressure::Target, cap),
+            [(5, SCRATCH_FIRST), (6, SCRATCH_FIRST)]
+        );
+        assert_eq!(pool.full.len(), 5);
+    }
+
+    #[test]
+    fn over_budget_floor_and_scaled_small_cap_reclaim_idle_chunks() {
+        for (cap, target_floor, over_floor) in [
+            (64 << 20, 16 << 20, 8 << 20),
+            (32 << 20, 16 << 20, 8 << 20),
+            (16 << 20, 8 << 20, 4 << 20),
+        ] {
+            assert_eq!(Spare::<usize>::trim_floor(TrimPressure::Target, cap), target_floor);
+            assert_eq!(Spare::<usize>::trim_floor(TrimPressure::OverBudget, cap), over_floor);
+
+            let mut pool = Spare::<usize>::new();
+            let mut returned: Vec<_> = (0..17).map(|i| (i, SCRATCH_CHUNK)).collect();
+            give_all(&mut pool, &mut returned, cap);
+            assert_eq!(pool.bytes, cap);
+            assert_eq!(returned.len(), 17 - (cap / SCRATCH_CHUNK) as usize);
+            assert!(pool.trim(45, TrimPressure::OverBudget, cap).is_empty());
+            for frame in [90, 135, 180, 225] {
+                pool.trim(frame, TrimPressure::OverBudget, cap);
+            }
+            assert_eq!(pool.bytes, over_floor);
+        }
+    }
+
+    #[test]
+    fn trim_scratch_updates_alive_counters_and_drops_on_worker_thread() {
+        let cap = 64 << 20;
+        let alive: [std::sync::atomic::AtomicU64; 8] = Default::default();
+        let pool = Mutex::new(Spare::<usize>::new());
+        {
+            let mut p = pool.lock().unwrap();
+            let mut full: Vec<_> = (0..7).map(|i| (i, SCRATCH_CHUNK)).collect();
+            let mut first: Vec<_> = (7..10).map(|i| (i, SCRATCH_FIRST)).collect();
+            give_all(&mut p, &mut full, cap);
+            give_all(&mut p, &mut first, cap);
+        }
+        let total = 7 * SCRATCH_CHUNK + 3 * SCRATCH_FIRST;
+        alive[1].store(10, Ordering::Relaxed);
+        alive[2].store(total, Ordering::Relaxed);
+        alive[3].store(10, Ordering::Relaxed);
+        alive[4].store(total, Ordering::Relaxed);
+
+        trim_scratch(&pool, &alive, 45, TrimPressure::Target, cap);
+        trim_scratch(&pool, &alive, 90, TrimPressure::Target, cap);
+        let p = pool.lock().unwrap();
+        assert_eq!(p.full, [3, 4, 5, 6]);
+        assert_eq!(p.first, [9]);
+        let left_bytes = 4 * SCRATCH_CHUNK + SCRATCH_FIRST;
+        assert_eq!(p.bytes, left_bytes);
+        assert_eq!(alive[1].load(Ordering::Relaxed), 5);
+        assert_eq!(alive[2].load(Ordering::Relaxed), left_bytes);
+        assert_eq!(alive[3].load(Ordering::Relaxed), 5);
+        assert_eq!(alive[4].load(Ordering::Relaxed), left_bytes);
+        drop(p);
+
+        struct Probe(mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let mut pool = Spare::new();
+        give_all(&mut pool, &mut (0..5).map(|_| (Probe(tx.clone()), SCRATCH_CHUNK)).collect(), cap);
+        assert!(pool.trim(45, TrimPressure::Target, cap).is_empty());
+        let worker = bind_trim_worker(move |pressure| {
+            let removed = pool.trim(90, pressure, cap);
+            assert_eq!(removed.len(), 1);
+            drop(removed);
+        })
+        .unwrap();
+        worker.try_send(TrimPressure::Target).unwrap();
+        let dropper = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_ne!(dropper, std::thread::current().id());
+        drop(worker);
+    }
+
+    #[test]
+    fn spare_demand_requires_two_cold_windows_after_burst_reuse() {
+        let cap = 64 << 20;
+        let mut pool = Spare::<usize>::new();
+        give_all(&mut pool, &mut (0..10).map(|i| (i, SCRATCH_CHUNK)).collect(), cap);
+        assert!(pool.trim(120, TrimPressure::Calm, cap).is_empty());
+        assert!(pool.trim(240, TrimPressure::Calm, cap).is_empty());
+        let mut busy: Vec<_> = (0..9).map(|_| (pool.take(SCRATCH_CHUNK).unwrap(), SCRATCH_CHUNK)).collect();
+        give_all(&mut pool, &mut busy, cap);
+        assert!(pool.trim(360, TrimPressure::Calm, cap).is_empty());
+        assert!(pool.trim(480, TrimPressure::Calm, cap).is_empty());
+        assert_eq!(pool.trim(600, TrimPressure::Calm, cap).len(), 4);
+        assert_eq!(pool.bytes, 6 * SCRATCH_CHUNK);
+    }
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -8410,6 +8781,8 @@ impl Host {
                 mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
                 mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
                 mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
+                barriers_pending: std::sync::atomic::AtomicBool::new(false),
+                pending_barriers: Mutex::default(),
             })
         }
     }
@@ -8550,6 +8923,11 @@ impl Host {
             None
         };
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        // A producer can publish a newly reused slab buffer between earlier
+        // checks and taking the upload queues; zero-fill before any upload.
+        if (total > 0 || !owned.is_empty()) && crate::ownedslab::zeros_waiting() {
+            self.flush_slab_zeros(number);
+        }
         if total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
@@ -8621,6 +8999,11 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        // Direct graphics execution must wait behind copy-queue slab clears so
+        // a late zero-fill cannot race with and overwrite this readback upload.
+        if SLAB_ZEROS_UNWAITED.load(Ordering::Relaxed) {
+            self.behind_copies(crate::queues::GRAPHICS);
+        }
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
                 .iter()
@@ -8676,6 +9059,9 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        if crate::ownedslab::zeros_waiting() {
+            self.flush_slab_zeros(number);
+        }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
             let copies: Vec<CopyUp> = up
@@ -8703,6 +9089,9 @@ impl Host {
         }
         if owned.is_empty() {
             return;
+        }
+        if SLAB_ZEROS_UNWAITED.load(Ordering::Relaxed) {
+            self.behind_copies(crate::queues::GRAPHICS);
         }
         self.graphics_send(crate::queues::SEND_READBACK, |t| owned.iter().any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize)));
         let Some((lease, list)) = self.small_list() else {
@@ -8924,6 +9313,40 @@ impl Host {
         );
     }
 
+    /// Records copy-queue zero-fills for all newly reused copy-slab buffers
+    /// (`LARP_COPY_SLAB_REUSE=1`) in their own `ExecuteCommandLists` ahead of
+    /// any uploads or shader reads.
+    fn flush_slab_zeros(&self, number: u64) {
+        let zeros = crate::ownedslab::take_pending_zeros();
+        if zeros.is_empty() {
+            return;
+        }
+        let source = crate::ownedslab::zero_source().expect("reused slots require a zero source");
+        let Some((lease, list)) = self.copy_list() else {
+            fail(format_args!("no list for copy slab clears"));
+        };
+        // SAFETY: `list` is open on this thread's copy allocator; `source` is
+        // permanent; `retire(zeros)` retains every destination through `number`.
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                for (dst, len) in &zeros {
+                    list.CopyBufferRegion(dst, 0, source, 0, *len);
+                }
+                list.Close()?;
+                self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!("copy slab clears could not be sent on the copy queue ({e})"));
+        }
+        retire(zeros);
+        keep_copy(number, (lease, list));
+        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        SLAB_ZEROS_UNWAITED.store(true, Ordering::Relaxed);
+    }
+
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
     /// work so [`Host::copy_queue`] can advance and signal concurrently with
     /// CPU submission preparation. Called under the submission lock, as
@@ -8953,6 +9376,9 @@ impl Host {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
+        if queue == crate::queues::GRAPHICS {
+            SLAB_ZEROS_UNWAITED.store(false, Ordering::Relaxed);
+        }
         if value <= waited[queue] {
             return;
         }
@@ -8988,6 +9414,9 @@ impl Host {
         let copies = crate::pieces::take();
         if copies.is_empty() {
             return;
+        }
+        if crate::ownedslab::zeros_waiting() {
+            self.flush_slab_zeros(number);
         }
         crate::sparse::send(self);
         self.copies_behind_tiles();
@@ -9681,7 +10110,7 @@ impl Host {
         // queue was sent bytes for (a taken buffer's copy, a buffer
         // object's): the graphics queue, which runs them, goes behind
         // those first, as the submission's lists do.
-        if !copies.is_empty() {
+        if !copies.is_empty() || (!dirty.is_empty() && SLAB_ZEROS_UNWAITED.load(Ordering::Relaxed)) {
             self.behind_copies(crate::queues::GRAPHICS);
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
@@ -11739,6 +12168,9 @@ impl Host {
         if !crate::perf_flags::opt_copy_batch() {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             crate::hitch::execute_phase(crate::hitch::ExecutePhase::PiecesSend);
+            if crate::ownedslab::zeros_waiting() {
+                self.flush_slab_zeros(this_submission);
+            }
             self.pieces_send(this_submission);
         }
         // Textures of the title's events (`crate::texevents`): their copies
@@ -11795,6 +12227,11 @@ impl Host {
             if crate::heapfeed::queued() {
                 crate::heapfeed::send(self, this_submission);
             }
+        }
+        // Ensure any newly reused copy-slab buffers (even those with no upload)
+        // are zeroed on the copy queue before signalling and running lists.
+        if crate::ownedslab::zeros_waiting() {
+            self.flush_slab_zeros(this_submission);
         }
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
@@ -12489,10 +12926,48 @@ impl HostList {
         times
     }
 
+    /// Buffers an enhanced barrier group for ordered coalescing with adjacent
+    /// barriers (`LARP_COALESCE_MIXED_BARRIERS=1`), flushing the previous batch
+    /// to `self.list7` first if merging would violate ordering or hazard rules.
+    pub(crate) fn queue_barrier(
+        &self,
+        globals: &[crate::barriers::Global],
+        textures: &[crate::barriers::Texture],
+        held: &[ID3D12Resource],
+    ) {
+        if globals.is_empty() && textures.is_empty() {
+            return;
+        }
+        let mut batch = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        if !batch.try_merge_held(globals, textures, held) {
+            batch.record(&self.list7);
+            batch.clear();
+            let merged = batch.try_merge_held(globals, textures, held);
+            debug_assert!(merged, "fresh barrier batch must accept any input");
+        }
+        self.barriers_pending.store(!batch.is_empty(), Ordering::Relaxed);
+    }
+
+    /// Emits any buffered enhanced barriers onto `self.list7` before a command
+    /// that must observe them.
+    #[inline]
+    pub(crate) fn flush_barriers(&self) {
+        if !self.barriers_pending.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut batch = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+        if !batch.is_empty() {
+            batch.record(&self.list7);
+            batch.clear();
+        }
+        self.barriers_pending.store(false, Ordering::Relaxed);
+    }
+
     pub(crate) fn close(&self) {
-        // Flush any deferred emulated mesh draws and return their ring
-        // slots to `COMMON` in one batched barrier before the list's close.
+        // Flush any deferred emulated mesh draws, buffered enhanced barriers,
+        // and return mesh_emu ring slots to `COMMON` before the list's close.
         self.flush_mesh_emu();
+        self.flush_barriers();
         self.mesh_emu_common();
         crate::query::close(self);
         self.card_budget_out();
@@ -12554,6 +13029,7 @@ impl HostList {
             d.mesh_emu_batch_mask = 0;
             drop(d);
             if !items.is_empty() || !tail.is_empty() {
+                self.flush_barriers();
                 crate::mesh_emu::flush_batch(self, &items, &tail);
                 self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
             }
@@ -12589,6 +13065,7 @@ impl HostList {
         if items.is_empty() && tail.is_empty() {
             return;
         }
+        self.flush_barriers();
         crate::mesh_emu::flush_batch(self, &items, &tail);
         self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
     }
@@ -12791,6 +13268,9 @@ impl HostList {
         self.mesh_emu_holding.store(false, Ordering::Relaxed);
         self.mesh_emu_used.store(false, Ordering::Relaxed);
         self.mesh_emu_flush_gen.store(0, Ordering::Relaxed);
+        if self.barriers_pending.swap(false, Ordering::Relaxed) {
+            self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -12995,6 +13475,7 @@ impl HostList {
             from
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
+        self.flush_barriers();
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
     }
@@ -13014,6 +13495,7 @@ impl HostList {
             })
             .collect();
         if !barriers.is_empty() {
+            self.flush_barriers();
             // SAFETY: an open list and live textures (`away`).
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
@@ -13244,6 +13726,7 @@ impl HostList {
     /// Under `LARP_D3D12_DRED`, keeps `notes` (and timestamp stamps) aligned
     /// with D3D12's `D3D12_AUTO_BREADCRUMB_OP_SETMARKER` breadcrumb history.
     pub(crate) fn pix_set_marker(&self, name: &str) {
+        self.flush_barriers();
         let notes = dred_on().then(|| self.notes.lock().unwrap_or_else(|e| e.into_inner()));
         let text = if let Some(_notes) = notes.as_ref() {
             #[cfg(feature = "diagnostics")]
@@ -13275,6 +13758,7 @@ impl HostList {
 
     /// Records a title PIX `BeginEvent` with UTF-16LE NUL-terminated `name`.
     pub(crate) fn pix_begin_event(&self, name: &str) {
+        self.flush_barriers();
         crate::pix::with_utf16_nul(name, |wide| {
             // SAFETY: an open host list; the runtime copies the UTF-16LE buffer on record.
             unsafe {
@@ -13295,6 +13779,7 @@ impl HostList {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1))
             .is_ok()
         {
+            self.flush_barriers();
             // SAFETY: an open host list with a matching open BeginEvent on this list.
             unsafe { self.list.EndEvent() };
         }
@@ -13466,6 +13951,7 @@ impl HostList {
             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
+        self.flush_barriers();
         unsafe {
             if *readable {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
@@ -13884,6 +14370,7 @@ impl HostList {
         });
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
+        self.flush_barriers();
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
@@ -13913,6 +14400,7 @@ impl HostList {
         };
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
+        self.flush_barriers();
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
@@ -20310,6 +20798,8 @@ pub(crate) mod pix_test_support {
             mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
             mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
             mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
+            barriers_pending: std::sync::atomic::AtomicBool::new(false),
+            pending_barriers: Mutex::default(),
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),
