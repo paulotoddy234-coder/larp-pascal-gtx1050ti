@@ -1377,6 +1377,12 @@ pub fn build_launch_env(
     env.insert("LARP_QUERY_POOL".to_string(), "1".to_string());
     env.insert("LARP_ASYNC_LOG".to_string(), "1".to_string());
     env.insert("LARP_DSTORAGE_URGENT".to_string(), "1".to_string());
+    // Vodka v0.7.7 lean VRAM & CPU pack (auto-v16-vodka077-lean winner: -35% GPU wait, -65% pager hitches, -0.7 GB Commit).
+    env.insert("LARP_GEOMETRY_TILE_HEAPS".to_string(), "1".to_string());
+    env.insert("LARP_SPARSE_PRESSURE_UNMAP".to_string(), "1".to_string());
+    env.insert("LARP_BIND_SPARE_TRIM".to_string(), "1".to_string());
+    env.insert("LARP_PAGER_YIELD_TIER".to_string(), "1".to_string());
+    env.insert("LARP_LAZY_SPARE_LIST".to_string(), "1".to_string());
 
     // Read cache v2 on SSD for games stored on slow mechanical HDDs.
     if options.ssd_read_cache {
@@ -1579,6 +1585,13 @@ mod tests {
         assert_eq!(env.get("LARP_QUERY_POOL").map(String::as_str), Some("1"));
         assert_eq!(env.get("LARP_ASYNC_LOG").map(String::as_str), Some("1"));
         assert_eq!(env.get("LARP_DSTORAGE_URGENT").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_GEOMETRY_TILE_HEAPS").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_SPARSE_PRESSURE_UNMAP").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_BIND_SPARE_TRIM").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_PAGER_YIELD_TIER").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_LAZY_SPARE_LIST").map(String::as_str), Some("1"));
+        assert!(!env.contains_key("LARP_COPY_SLAB_REUSE"));
+        assert!(!env.contains_key("LARP_COALESCE_MIXED_BARRIERS"));
         assert!(!env.contains_key("LARP_PACK_COPIES"));
         assert_eq!(env.get("LARP_MESH_EMU_COMPACT").map(String::as_str), Some("0"));
         assert_eq!(env.get("LARP_XMEM_LAZY_PHYSICAL").map(String::as_str), Some("1"));
