@@ -71,6 +71,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PAGER_YIELD_TIER",
     "LARP_LAZY_SPARE_LIST",
     "LARP_COALESCE_MIXED_BARRIERS",
+    "LARP_SCOPED_CARD_BARRIERS",
+    "LARP_DISABLE_ECOQOS",
+    "LARP_MIPS_DEFER_SENT",
+    "LARP_XMA_SIMD",
+    "LARP_DSP_SIMD",
+    "LARP_FSR_NATIVE_FULL",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -649,6 +655,12 @@ mod tests {
             ("LARP_PAGER_YIELD_TIER", "1"),
             ("LARP_LAZY_SPARE_LIST", "1"),
             ("LARP_COALESCE_MIXED_BARRIERS", "1"),
+            ("LARP_SCOPED_CARD_BARRIERS", "1"),
+            ("LARP_DISABLE_ECOQOS", "1"),
+            ("LARP_MIPS_DEFER_SENT", "1"),
+            ("LARP_XMA_SIMD", "1"),
+            ("LARP_DSP_SIMD", "1"),
+            ("LARP_FSR_NATIVE_FULL", "1"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));

@@ -324,13 +324,45 @@ fn render_size_align() -> bool {
     *ON
 }
 
-fn sized(width: i32, height: i32, scale: f64, align_half_width: bool) -> (i32, i32) {
+fn parse_fsr_native_full(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// Strictly opt-in (`LARP_FSR_NATIVE_FULL=1`): renders native (`scale == 1.0`)
+/// FSR and DLSS at the full output rectangle (e.g. `1920x1080`) instead of
+/// snapping down to the 16-pixel grid (`1920x1072`).
+fn fsr_native_full() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = parse_fsr_native_full(std::env::var("LARP_FSR_NATIVE_FULL").ok().as_deref());
+        if on {
+            tracing::info!(
+                "upscaler: full native output rectangle enabled for native FSR/DLSS (LARP_FSR_NATIVE_FULL=1)"
+            );
+        }
+        on
+    });
+    *ON
+}
+
+fn sized(
+    width: i32,
+    height: i32,
+    scale: f64,
+    align_half_width: bool,
+    upscaler: u32,
+    native_full: bool,
+) -> (i32, i32) {
+    let unit = if native_full && scale == 1.0 && matches!(upscaler, DLSS | FSR) {
+        1
+    } else {
+        GRID
+    };
     let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-        lines.min(output / GRID).max(1) * GRID
+        let lines = (f64::from(output) * scale / f64::from(unit) + 0.5).floor() as i32;
+        lines.min(output / unit).max(1) * unit
     };
     let (mut w, h) = (side(width), side(height));
-    if align_half_width && w * 2 == width && h * 2 != height && w + GRID <= width {
+    if unit == GRID && align_half_width && w * 2 == width && h * 2 != height && w + GRID <= width {
         w += GRID;
     }
     (w, h)
@@ -338,10 +370,13 @@ fn sized(width: i32, height: i32, scale: f64, align_half_width: bool) -> (i32, i
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
 /// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// line of the title's grid ([`GRID`]) that is not past the output's (or the
+/// full output rectangle for native FSR/DLSS when `LARP_FSR_NATIVE_FULL=1`).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
-    let (w, h) = sized(width, height, scale, render_size_align());
+    let taken = taken();
+    let scale = f64::from(f32::from_bits(taken as u32));
+    let upscaler = upscaler_of(taken);
+    let (w, h) = sized(width, height, scale, render_size_align(), upscaler, fsr_native_full());
     if answers() && width > 0 {
         crate::mip_bias::set_scale(Some(w as f32 / width as f32));
     }
@@ -1830,7 +1865,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset, sized};
+    use super::{
+        DITTO, DLSS, FSR, History, OWN, parse_fsr_native_full, parse_negate_jitter, parse_preset,
+        sized,
+    };
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1912,11 +1950,44 @@ mod tests {
 
     #[test]
     fn render_size_align_bumps_exact_half_width_when_height_is_not_half() {
-        assert_eq!(sized(1280, 720, 0.5, true), (656, 368));
-        assert_eq!(sized(1920, 1080, 0.5, true), (976, 544));
-        assert_eq!(sized(1664, 936, 0.5, true), (848, 464));
-        assert_eq!(sized(1280, 720, 0.5, false), (640, 368));
-        assert_eq!(sized(2560, 1440, 0.5, true), (1280, 720));
+        assert_eq!(sized(1280, 720, 0.5, true, FSR, false), (656, 368));
+        assert_eq!(sized(1920, 1080, 0.5, true, FSR, false), (976, 544));
+        assert_eq!(sized(1664, 936, 0.5, true, FSR, false), (848, 464));
+        assert_eq!(sized(1280, 720, 0.5, false, FSR, false), (640, 368));
+        assert_eq!(sized(2560, 1440, 0.5, true, FSR, false), (1280, 720));
+    }
+
+    #[test]
+    fn fsr_native_full_flag_is_strictly_opt_in() {
+        assert!(!parse_fsr_native_full(None));
+        assert!(!parse_fsr_native_full(Some("")));
+        assert!(!parse_fsr_native_full(Some("0")));
+        assert!(!parse_fsr_native_full(Some("true")));
+        assert!(parse_fsr_native_full(Some("1")));
+        assert!(parse_fsr_native_full(Some(" 1 ")));
+    }
+
+    #[test]
+    fn fsr_native_full_renders_whole_output_when_opted_in_and_keeps_scaled_on_grid() {
+        // Default OFF: snaps down to the 16-pixel grid (1920x1072).
+        assert_eq!(sized(1920, 1080, 1.0, false, FSR, false), (1920, 1072));
+        assert_eq!(sized(1920, 1080, 1.0, false, DLSS, false), (1920, 1072));
+
+        // Opt-in ON: native FSR and DLSS use the full output rectangle.
+        assert_eq!(sized(1920, 1080, 1.0, false, FSR, true), (1920, 1080));
+        assert_eq!(sized(2560, 1440, 1.0, false, FSR, true), (2560, 1440));
+        assert_eq!(sized(1920, 1080, 1.0, false, DLSS, true), (1920, 1080));
+        // Non-FSR/DLSS upscalers stay on the 16-pixel grid.
+        assert_eq!(sized(1920, 1080, 1.0, false, DITTO, true), (1920, 1072));
+        assert_eq!(sized(1920, 1080, 1.0, false, OWN, true), (1920, 1072));
+
+        // Scaled FSR and DLSS stay on whole 16-pixel tiles even when ON.
+        for upscaler in [FSR, DLSS] {
+            for scale in [0.77, 0.667, 0.58, 0.5] {
+                let (w, h) = sized(1920, 1080, scale, false, upscaler, true);
+                assert_eq!((w % 16, h % 16), (0, 0), "upscaler={upscaler} scale={scale}");
+            }
+        }
     }
 }
 

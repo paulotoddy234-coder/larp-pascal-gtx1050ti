@@ -983,6 +983,19 @@ impl Xma {
     }
 }
 
+fn xma_simd_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xma::simd_enabled();
+        if on {
+            tracing::info!(
+                "audio: XMA 64-bit bit reservoir, SIMD PCM packing, and two-slice copy enabled (LARP_XMA_SIMD=1)"
+            );
+        }
+        on
+    })
+}
+
 /// Decode and publish at most one output block. The mixer can advance its
 /// read position throughout decoding; shared words are read from a snapshot.
 fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
@@ -1012,20 +1025,59 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     let (s0, s1) = voice.pcm.as_slices();
     let n0 = take.min(s0.len());
     let n1 = take - n0;
-    let dst = out.as_chunks_mut::<2>().0;
-    let mut peak = voice.trace.peak;
-    for (dst_pair, &sample) in dst[..n0].iter_mut().zip(&s0[..n0]) {
-        peak = peak.max(sample.saturating_abs());
-        *dst_pair = sample.to_le_bytes();
+    if xma_simd_enabled() {
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `s0[..n0]` and `s1[..n1]` hold `take <= SAMPLES_PER_BLOCK`
+            // samples (`take * 2 <= BLOCK_BYTES == out.len()`) in private VecDeque
+            // storage disjoint from the guest heap slice `out`.
+            unsafe {
+                let dst = out.as_mut_ptr();
+                std::ptr::copy_nonoverlapping(s0.as_ptr().cast::<u8>(), dst, n0 * 2);
+                if n1 != 0 {
+                    std::ptr::copy_nonoverlapping(s1.as_ptr().cast::<u8>(), dst.add(n0 * 2), n1 * 2);
+                }
+            }
+            if take < SAMPLES_PER_BLOCK {
+                out[take * 2..].fill(0);
+            }
+        }
+        #[cfg(target_endian = "big")]
+        {
+            let dst = out.as_chunks_mut::<2>().0;
+            for (dst_pair, &sample) in dst[..n0].iter_mut().zip(&s0[..n0]) {
+                *dst_pair = sample.to_le_bytes();
+            }
+            for (dst_pair, &sample) in dst[n0..n0 + n1].iter_mut().zip(&s1[..n1]) {
+                *dst_pair = sample.to_le_bytes();
+            }
+            if take < SAMPLES_PER_BLOCK {
+                dst[take..].fill([0, 0]);
+            }
+        }
+        if cfg!(any(test, feature = "diagnostics")) || tracing::enabled!(tracing::Level::DEBUG) {
+            let mut peak = voice.trace.peak;
+            for &sample in s0[..n0].iter().chain(&s1[..n1]) {
+                peak = peak.max(sample.saturating_abs());
+            }
+            voice.trace.peak = peak;
+        }
+    } else {
+        let dst = out.as_chunks_mut::<2>().0;
+        let mut peak = voice.trace.peak;
+        for (dst_pair, &sample) in dst[..n0].iter_mut().zip(&s0[..n0]) {
+            peak = peak.max(sample.saturating_abs());
+            *dst_pair = sample.to_le_bytes();
+        }
+        for (dst_pair, &sample) in dst[n0..n0 + n1].iter_mut().zip(&s1[..n1]) {
+            peak = peak.max(sample.saturating_abs());
+            *dst_pair = sample.to_le_bytes();
+        }
+        if take < SAMPLES_PER_BLOCK {
+            dst[take..].fill([0, 0]);
+        }
+        voice.trace.peak = peak;
     }
-    for (dst_pair, &sample) in dst[n0..n0 + n1].iter_mut().zip(&s1[..n1]) {
-        peak = peak.max(sample.saturating_abs());
-        *dst_pair = sample.to_le_bytes();
-    }
-    if take < SAMPLES_PER_BLOCK {
-        dst[take..].fill([0, 0]);
-    }
-    voice.trace.peak = peak;
     voice.pcm.drain(..take);
     voice.trace.produced += SAMPLES_PER_BLOCK / decoding.channels();
     publish(context, size, (write + 1) % size, ring);

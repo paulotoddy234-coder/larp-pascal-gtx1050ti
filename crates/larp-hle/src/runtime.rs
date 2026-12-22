@@ -1,7 +1,7 @@
 //! Process-wide state the implementations need.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -191,6 +191,43 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
+const THROTTLING_SPEED: u32 =
+    windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+const THROTTLING_TIMER: u32 =
+    windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+
+fn parse_disable_ecoqos(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// Strictly opt-in (`LARP_DISABLE_ECOQOS=1`): also opts the process out of
+/// Windows EcoQoS execution-speed power throttling alongside the 1 ms mixer
+/// timer opt-out.
+fn disable_ecoqos_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_disable_ecoqos(std::env::var("LARP_DISABLE_ECOQOS").ok().as_deref());
+        if on {
+            tracing::info!(
+                "runtime: EcoQoS execution-speed power throttling opt-out enabled (LARP_DISABLE_ECOQOS=1)"
+            );
+        }
+        on
+    })
+}
+
+fn configure_throttling(disable_ecoqos: bool, mut apply: impl FnMut(u32) -> bool) {
+    if !disable_ecoqos {
+        apply(THROTTLING_TIMER);
+    } else if !apply(THROTTLING_SPEED | THROTTLING_TIMER) {
+        // If the combined update is rejected on older Windows builds, apply
+        // each opt-out independently so the 1 ms mixer timer opt-out is never
+        // dropped silently.
+        apply(THROTTLING_SPEED);
+        apply(THROTTLING_TIMER);
+    }
+}
+
 /// Gives the process the console's millisecond timers. Titles pace
 /// themselves with short waits (the title's audio mixer sleeps
 /// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
@@ -201,22 +238,65 @@ pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
     };
-    let keep = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-        StateMask: 0,
-    };
-    // SAFETY: plain process settings; `keep` outlives the call.
+    configure_throttling(disable_ecoqos_enabled(), |mask| {
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: mask,
+            StateMask: 0,
+        };
+        // SAFETY: plain process settings; `state` outlives the call.
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                size_of_val(&state) as u32,
+            ) != 0
+        }
+    });
+    // SAFETY: plain process-wide timer resolution request.
     unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        );
         timeBeginPeriod(1);
+    }
+}
+
+#[cfg(test)]
+mod throttling_tests {
+    use super::{THROTTLING_SPEED, THROTTLING_TIMER, configure_throttling, parse_disable_ecoqos};
+
+    #[test]
+    fn disable_ecoqos_flag_is_strictly_opt_in() {
+        assert!(!parse_disable_ecoqos(None));
+        assert!(!parse_disable_ecoqos(Some("")));
+        assert!(!parse_disable_ecoqos(Some("0")));
+        assert!(!parse_disable_ecoqos(Some("true")));
+        assert!(parse_disable_ecoqos(Some("1")));
+        assert!(parse_disable_ecoqos(Some(" 1 ")));
+        assert_eq!(THROTTLING_SPEED, 0x1);
+    }
+
+    #[test]
+    fn ecoqos_opt_out_preserves_timers_and_handles_older_windows() {
+        let masks = |disable_ecoqos: bool, combined_ok: bool| {
+            let mut calls = Vec::new();
+            configure_throttling(disable_ecoqos, |mask| {
+                calls.push(mask);
+                combined_ok
+            });
+            calls
+        };
+        assert_eq!(masks(false, true), [THROTTLING_TIMER]);
+        assert_eq!(masks(false, false), [THROTTLING_TIMER]);
+        assert_eq!(masks(true, true), [THROTTLING_SPEED | THROTTLING_TIMER]);
+        assert_eq!(
+            masks(true, false),
+            [
+                THROTTLING_SPEED | THROTTLING_TIMER,
+                THROTTLING_SPEED,
+                THROTTLING_TIMER,
+            ]
+        );
     }
 }

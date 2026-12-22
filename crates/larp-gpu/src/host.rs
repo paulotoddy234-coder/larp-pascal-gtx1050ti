@@ -9722,15 +9722,31 @@ impl Host {
             mips_bytes,
             mips_started.elapsed().as_micros() as u64,
         );
-        for (handle, hosted) in &shows {
-            hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
-            // handle's slots are made again below.
-            crate::texevents::handle_sent(*handle, hosted);
+        if crate::mips::defer_sent_enabled() {
+            let mut handles = Vec::with_capacity(shows.len());
+            for (handle, hosted) in &shows {
+                hosted.set_sent(number);
+                // One exchanged with no drain's copies behind it waited behind
+                // the handle's entry: it is the entry from here on, before the
+                // handle's slots are made again below.
+                crate::texevents::handle_sent(*handle, hosted);
+                handles.push(*handle);
+            }
             // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
+            // sent from here on (`crate::mips::level_image`), batched and
+            // deferred off-lock on `MIPS` contention (`LARP_MIPS_DEFER_SENT=1`).
+            crate::mips::sent_batch(&handles);
+        } else {
+            for (handle, hosted) in &shows {
+                hosted.set_sent(number);
+                // One exchanged with no drain's copies behind it waited behind
+                // the handle's entry: it is the entry from here on, before the
+                // handle's slots are made again below.
+                crate::texevents::handle_sent(*handle, hosted);
+                // A loaded handle's upload is on the queue ahead of anything
+                // sent from here on (`crate::mips::level_image`).
+                crate::mips::sent(*handle);
+            }
         }
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
@@ -13952,6 +13968,33 @@ impl HostList {
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         self.flush_barriers();
+        if crate::barriers::scoped_card_barriers_enabled() {
+            let (before, before_n) = crate::barriers::card_copy_barriers_before(
+                false,
+                Some(shadow.buffer.as_raw()),
+                buffer.as_raw(),
+                *readable,
+            );
+            let (after, after_n) = crate::barriers::card_copy_barriers_after(
+                false,
+                Some(shadow.buffer.as_raw()),
+                buffer.as_raw(),
+            );
+            crate::barriers::record_buffers(&self.list7, &before[..before_n]);
+            // SAFETY: an open list; both buffers are live and the ranges inside
+            // them (checked above).
+            unsafe {
+                self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
+            }
+            crate::barriers::record_buffers(&self.list7, &after[..after_n]);
+            *readable = true;
+            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
+                std::ptr::from_ref(shadow) as usize,
+                address as usize,
+                (address + len) as usize,
+            ));
+            return Some((buffer.clone(), at));
+        }
         unsafe {
             if *readable {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);

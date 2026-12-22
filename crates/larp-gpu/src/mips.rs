@@ -227,8 +227,11 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -506,10 +509,117 @@ struct Mips {
 }
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+static SENT_PENDING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static HAS_PENDING: AtomicBool = AtomicBool::new(false);
+
+struct SentWake {
+    pending: Mutex<bool>,
+    cv: Condvar,
+}
+
+static SENT_WORKER: OnceLock<Option<Arc<SentWake>>> = OnceLock::new();
+
+fn parse_defer_sent(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// Strictly opt-in (`LARP_MIPS_DEFER_SENT=1`): batches `mips::sent` per
+/// submission and defers `MIPS` lock acquisition onto a background worker
+/// when `MIPS` is contended so `Host::texture_send` never blocks.
+pub(crate) fn defer_sent_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_defer_sent(std::env::var("LARP_MIPS_DEFER_SENT").ok().as_deref());
+        if on {
+            tracing::info!(
+                "mip handles: deferred non-blocking sent batch enabled (LARP_MIPS_DEFER_SENT=1)"
+            );
+        }
+        on
+    })
+}
+
+fn drain_sent(m: &mut Mips) {
+    if !HAS_PENDING.load(Acquire) {
+        return;
+    }
+    let ready = {
+        let mut pending = SENT_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        HAS_PENDING.store(false, Release);
+        std::mem::take(&mut *pending)
+    };
+    for handle in ready {
+        if let Ok(r) = record(m, handle)
+            && let Some(l) = r.loaded.as_mut()
+        {
+            l.unsent = None;
+            l.sent = true;
+        }
+    }
+}
+
+fn try_drain_sent() -> bool {
+    let mut g = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    drain_sent(g.get_or_insert_with(Mips::default));
+    true
+}
+
+fn wake_sent_worker() {
+    let worker = SENT_WORKER.get_or_init(|| {
+        let wake = Arc::new(SentWake {
+            pending: Mutex::new(false),
+            cv: Condvar::new(),
+        });
+        let thread_wake = Arc::clone(&wake);
+        match std::thread::Builder::new()
+            .name("larp-mip-sent".into())
+            .spawn(move || {
+                loop {
+                    {
+                        let mut flag = thread_wake
+                            .pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        while !*flag {
+                            flag = thread_wake
+                                .cv
+                                .wait(flag)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                        *flag = false;
+                    }
+                    with_mips(|_| ());
+                }
+            }) {
+            Ok(_) => Some(wake),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "mip handles: failed to spawn larp-mip-sent worker; pending sent handles will drain on next mips access"
+                );
+                None
+            }
+        }
+    });
+    if let Some(wake) = worker {
+        let mut flag = wake.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let was = *flag;
+        *flag = true;
+        if !was {
+            wake.cv.notify_one();
+        }
+    }
+}
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let m = g.get_or_insert_with(Mips::default);
+    drain_sent(m);
+    f(m)
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -1820,6 +1930,9 @@ pub(crate) fn kept_bytes() -> u64 {
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
+    if HAS_PENDING.load(Acquire) {
+        try_drain_sent();
+    }
     with_mips(|m| m.store.trim());
 }
 
@@ -2273,6 +2386,25 @@ pub(crate) fn sent(handle: u64) {
             l.sent = true;
         }
     });
+}
+
+/// Batched, non-blocking counterpart to [`sent`] (`LARP_MIPS_DEFER_SENT=1`):
+/// enqueues `handles`, drains immediately under one `MIPS` lock when
+/// uncontended, and otherwise returns immediately while waking the
+/// `"larp-mip-sent"` worker so `Host::texture_send` never stalls.
+pub(crate) fn sent_batch(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    {
+        let mut pending = SENT_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        pending.extend_from_slice(handles);
+        HAS_PENDING.store(true, Release);
+    }
+    if try_drain_sent() {
+        return;
+    }
+    wake_sent_worker();
 }
 
 /// A reader's plain image of title level `level` of loaded handle
@@ -2814,5 +2946,159 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod defer_sent_tests {
+    use std::sync::{Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn loaded_record() -> Record {
+        Record {
+            range: Range {
+                kind: Kind::Whole,
+                texinfo: 0x1000,
+                class: 0,
+                desc: [0; 14],
+                first: 0,
+                size: 0,
+                cpu_read: false,
+                shifted: false,
+                content: None,
+            },
+            key: [0; 14],
+            shown: None,
+            shown_name: None,
+            shown_whole: false,
+            shown_hashes: None,
+            target: 0,
+            changes: VecDeque::new(),
+            next_change: 0,
+            cpu_slices: BTreeMap::new(),
+            cpu_image: None,
+            loaded: Some(Box::new(Loading {
+                field: true,
+                told: true,
+                objects: 0,
+                row_prefix: None,
+                unsent: None,
+                sent: false,
+            })),
+        }
+    }
+
+    #[test]
+    fn defer_sent_flag_is_strictly_opt_in() {
+        assert!(!parse_defer_sent(None));
+        assert!(!parse_defer_sent(Some("")));
+        assert!(!parse_defer_sent(Some("0")));
+        assert!(!parse_defer_sent(Some("true")));
+        assert!(parse_defer_sent(Some("1")));
+        assert!(parse_defer_sent(Some(" 1 ")));
+    }
+
+    #[test]
+    fn sent_batch_does_not_block_while_mips_locked_and_with_mips_drains() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = with_mips(|m| insert(m, loaded_record()));
+        let guard = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let (done_tx, done_rx) = mpsc::channel();
+        let submit = std::thread::spawn(move || {
+            sent_batch(&[handle]);
+            done_tx.send(()).unwrap();
+        });
+        let returned = done_rx.recv_timeout(Duration::from_secs(5));
+        if returned.is_err() {
+            drop(guard);
+            submit.join().unwrap();
+            panic!("sent_batch blocked while MIPS lock was held");
+        }
+        submit.join().unwrap();
+        assert!(HAS_PENDING.load(Acquire));
+        drop(guard);
+        with_mips(|m| {
+            assert!(!HAS_PENDING.load(Acquire));
+            let r = record(m, handle).unwrap();
+            assert!(r.loaded.as_ref().unwrap().sent);
+        });
+        field_names(handle, false);
+    }
+
+    #[test]
+    fn release_before_drain_does_not_mark_reused_slot_sent() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let old = with_mips(|m| insert(m, loaded_record()));
+        let mut guard = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let m = guard.as_mut().unwrap();
+        free(m, old);
+        let fresh = insert(m, loaded_record());
+        assert_ne!(old, fresh);
+        assert_eq!(parts(old).unwrap().0, parts(fresh).unwrap().0);
+        let (done_tx, done_rx) = mpsc::channel();
+        let submit = std::thread::spawn(move || {
+            sent_batch(&[old]);
+            done_tx.send(()).unwrap();
+        });
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        submit.join().unwrap();
+        drain_sent(m);
+        assert!(!HAS_PENDING.load(Acquire));
+        assert!(!record(m, fresh).unwrap().loaded.as_ref().unwrap().sent);
+        drop(guard);
+
+        sent_batch(&[fresh]);
+        with_mips(|m| {
+            assert!(record(m, fresh).unwrap().loaded.as_ref().unwrap().sent);
+        });
+        field_names(fresh, false);
+    }
+
+    #[test]
+    fn sent_batch_contention_rounds_never_strand_wake() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = with_mips(|m| insert(m, loaded_record()));
+        std::thread::scope(|scope| {
+            let (go_tx, go_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            scope.spawn(move || {
+                while go_rx.recv().is_ok() {
+                    sent_batch(&[handle]);
+                    done_tx.send(()).unwrap();
+                }
+            });
+            for round in 0..256 {
+                let mut guard = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+                let m = guard.get_or_insert_with(Mips::default);
+                drain_sent(m);
+                record(m, handle).unwrap().loaded.as_mut().unwrap().sent = false;
+                go_tx.send(()).unwrap();
+                if round % 2 == 0 {
+                    done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    drop(guard);
+                } else {
+                    drop(guard);
+                    done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                // Wait strictly on HAS_PENDING without touching MIPS so no
+                // caller can rescue a stranded worker wake.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while HAS_PENDING.load(Acquire) && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                assert!(!HAS_PENDING.load(Acquire), "stranded wake on round {round}");
+                with_mips(|m| {
+                    assert!(
+                        record(m, handle).unwrap().loaded.as_ref().unwrap().sent,
+                        "handle not marked sent on round {round}"
+                    );
+                });
+            }
+        });
+        field_names(handle, false);
     }
 }
