@@ -46,7 +46,7 @@ fn direct_larp_release() -> GitHubRelease {
     }
 }
 
-const USER_AGENT: &str = "larp-launcher/0.2.2 (+https://github.com/paulotoddy234-coder/larp-pascal-gtx1050ti)";
+const USER_AGENT: &str = "larp-launcher/0.2.3 (+https://github.com/paulotoddy234-coder/larp-pascal-gtx1050ti)";
 
 /// Installation parameters passed to the background worker thread.
 #[derive(Debug, Clone)]

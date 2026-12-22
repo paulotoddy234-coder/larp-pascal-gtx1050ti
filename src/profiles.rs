@@ -1383,6 +1383,13 @@ pub fn build_launch_env(
     env.insert("LARP_BIND_SPARE_TRIM".to_string(), "1".to_string());
     env.insert("LARP_PAGER_YIELD_TIER".to_string(), "1".to_string());
     env.insert("LARP_LAZY_SPARE_LIST".to_string(), "1".to_string());
+    // v0.2.3 zero-preload CPU/GPU/Audio pack (auto-v18-v023-pack winner: +8.8% med / +12.5% p25 in 3500-5500 draws, -23% prep, -50% >=1s hitches).
+    env.insert("LARP_SCOPED_CARD_BARRIERS".to_string(), "1".to_string());
+    env.insert("LARP_DISABLE_ECOQOS".to_string(), "1".to_string());
+    env.insert("LARP_MIPS_DEFER_SENT".to_string(), "1".to_string());
+    env.insert("LARP_XMA_SIMD".to_string(), "1".to_string());
+    env.insert("LARP_DSP_SIMD".to_string(), "1".to_string());
+    env.insert("LARP_FSR_NATIVE_FULL".to_string(), "1".to_string());
 
     // Read cache v2 on SSD for games stored on slow mechanical HDDs.
     if options.ssd_read_cache {
@@ -1590,6 +1597,12 @@ mod tests {
         assert_eq!(env.get("LARP_BIND_SPARE_TRIM").map(String::as_str), Some("1"));
         assert_eq!(env.get("LARP_PAGER_YIELD_TIER").map(String::as_str), Some("1"));
         assert_eq!(env.get("LARP_LAZY_SPARE_LIST").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_SCOPED_CARD_BARRIERS").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_DISABLE_ECOQOS").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_MIPS_DEFER_SENT").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_XMA_SIMD").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_DSP_SIMD").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_FSR_NATIVE_FULL").map(String::as_str), Some("1"));
         assert!(!env.contains_key("LARP_COPY_SLAB_REUSE"));
         assert!(!env.contains_key("LARP_COALESCE_MIXED_BARRIERS"));
         assert!(!env.contains_key("LARP_PACK_COPIES"));
