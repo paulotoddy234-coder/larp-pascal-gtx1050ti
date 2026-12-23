@@ -368,6 +368,24 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_COMPACT_PREBUILT",
     "LARP_RT_COMPACT_MOST",
     "LARP_RT_SLAB_HEAPS",
+    // HDD-like-SSD read-through cache, DirectStorage elevator/queue cap,
+    // title working-set reporting, and low-RAM/low-VRAM survival caps.
+    "LARP_READ_CACHE_GB",
+    "LARP_READ_CACHE_DIR",
+    "LARP_READ_CACHE_V2",
+    "LARP_READ_CACHE_PACK",
+    "LARP_READ_CACHE_RAM_MB",
+    "LARP_READ_CACHE_HDD_SERIAL",
+    "LARP_READ_CACHE_READAHEAD",
+    "LARP_DSTORAGE_QUEUE_MB",
+    "LARP_DSTORAGE_ELEVATOR",
+    "LARP_TITLE_MEMORY",
+    "LARP_PC_HEAP_MB",
+    "LARP_TEXHEAP_BLOCK_MB",
+    "LARP_OWNED_SLAB_SLACK_MB",
+    "LARP_SCRATCH_SPARE_MB",
+    "LARP_SNAPSHOT_POOL_MB",
+    "LARP_PIECES_UPLOAD_MB",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -1251,6 +1269,43 @@ mod tests {
                 changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
                 assert_eq!(base.identity(), changed.identity());
                 assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+            }
+        }
+    }
+
+    #[test]
+    fn readcache_elevator_and_low_mem_knobs_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in [
+            "LARP_READ_CACHE_GB",
+            "LARP_READ_CACHE_DIR",
+            "LARP_READ_CACHE_V2",
+            "LARP_READ_CACHE_PACK",
+            "LARP_READ_CACHE_RAM_MB",
+            "LARP_READ_CACHE_HDD_SERIAL",
+            "LARP_READ_CACHE_READAHEAD",
+            "LARP_DSTORAGE_QUEUE_MB",
+            "LARP_DSTORAGE_ELEVATOR",
+            "LARP_TITLE_MEMORY",
+            "LARP_CARD_HEAP_MB",
+            "LARP_PC_HEAP_MB",
+            "LARP_TEX_BLOCK_MB",
+            "LARP_TEXHEAP_BLOCK_MB",
+            "LARP_OWNED_SLAB_SLACK_MB",
+            "LARP_SCRATCH_SPARE_MB",
+            "LARP_SNAPSHOT_POOL_MB",
+            "LARP_PIECES_UPLOAD_MB",
+        ] {
+            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))), "{key}_EXTRA");
+            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
+                assert!(!affects_blobs(OsStr::new(&spelling)), "{spelling}");
+                for value in ["0", "1", "16", "title"] {
+                    let mut changed = base.clone();
+                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
+                    assert_eq!(base.identity(), changed.identity());
+                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+                }
             }
         }
     }

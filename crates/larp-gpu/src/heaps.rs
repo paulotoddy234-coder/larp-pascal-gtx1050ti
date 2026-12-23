@@ -148,11 +148,9 @@ fn heap_size() -> u64 {
     *SIZE.get_or_init(|| heap_size_for(host.adapter_memory()))
 }
 
-// Isolate the buffer part of iguessrob's LarpCity #4574, following Fr4nzz's
-// #5100. Preserve MOST even with a 32 MiB heap so the same buffers stay
-// placed in both runs. Smaller heaps could not fit the largest piece.
-fn card_heap_override(raw: &str) -> Option<u64> {
+fn heap_override(raw: &str) -> Option<u64> {
     match raw.trim() {
+        "16" => Some(16 << 20),
         "32" => Some(32 << 20),
         "64" => Some(64 << 20),
         "128" => Some(128 << 20),
@@ -160,14 +158,39 @@ fn card_heap_override(raw: &str) -> Option<u64> {
     }
 }
 
-fn selected_heap_size(kind: Kind, automatic: impl FnOnce() -> u64, card: Option<u64>) -> u64 {
-    selected_heap_size_with(kind, automatic, card, crate::pieces::geometry_sizing)
+// Opt-in card buffer heap sizing (`LARP_CARD_HEAP_MB=16|32|64|128`).
+fn card_heap_override(raw: &str) -> Option<u64> {
+    heap_override(raw)
+}
+
+// Opt-in PC buffer heap sizing (`LARP_PC_HEAP_MB=16|32|64|128`) for Upload,
+// ReadBack, and Shared heaps on low-RAM hosts.
+fn pc_heap_override(raw: &str) -> Option<u64> {
+    heap_override(raw)
+}
+
+fn most_bytes_for(heap_size: u64) -> u64 {
+    MOST.min(heap_size)
+}
+
+fn most_bytes(kind: Kind) -> u64 {
+    most_bytes_for(heap_size_of(kind))
+}
+
+fn selected_heap_size(
+    kind: Kind,
+    automatic: impl FnOnce() -> u64,
+    card: Option<u64>,
+    pc: Option<u64>,
+) -> u64 {
+    selected_heap_size_with(kind, automatic, card, pc, crate::pieces::geometry_sizing)
 }
 
 fn selected_heap_size_with(
     kind: Kind,
     automatic: impl FnOnce() -> u64,
     card: Option<u64>,
+    pc: Option<u64>,
     geometry: impl FnOnce() -> (u64, bool),
 ) -> u64 {
     match kind {
@@ -177,13 +200,17 @@ fn selected_heap_size_with(
             geometry_heap_size(chunk, tight)
         }
         Kind::Card => card.unwrap_or_else(automatic),
-        // Preserve system memory heap sizing and the upload refill window.
-        Kind::Upload | Kind::ReadBack | Kind::Shared => automatic().max(64 << 20),
+        // Preserve system memory heap sizing and the upload refill window
+        // unless explicitly overridden via LARP_PC_HEAP_MB.
+        Kind::Upload | Kind::ReadBack | Kind::Shared => {
+            pc.unwrap_or_else(|| automatic().max(64 << 20))
+        }
     }
 }
 
 fn heap_size_of(kind: Kind) -> u64 {
     static CARD: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    static PC: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let card = if kind == Kind::Card {
         *CARD.get_or_init(|| {
             let raw = std::env::var("LARP_CARD_HEAP_MB").ok()?;
@@ -191,14 +218,28 @@ fn heap_size_of(kind: Kind) -> u64 {
             if let Some(bytes) = size {
                 tracing::info!("card buffer heap override: {} MiB", bytes >> 20);
             } else {
-                tracing::warn!("LARP_CARD_HEAP_MB expects 32, 64 or 128, using automatic sizing");
+                tracing::warn!("LARP_CARD_HEAP_MB expects 16, 32, 64 or 128, using automatic sizing");
             }
             size
         })
     } else {
         None
     };
-    selected_heap_size(kind, heap_size, card)
+    let pc = if matches!(kind, Kind::Upload | Kind::ReadBack | Kind::Shared) {
+        *PC.get_or_init(|| {
+            let raw = std::env::var("LARP_PC_HEAP_MB").ok()?;
+            let size = pc_heap_override(&raw);
+            if let Some(bytes) = size {
+                tracing::info!("PC buffer heap override: {} MiB (LARP_PC_HEAP_MB)", bytes >> 20);
+            } else {
+                tracing::warn!("LARP_PC_HEAP_MB expects 16, 32, 64 or 128, using automatic sizing");
+            }
+            size
+        })
+    } else {
+        None
+    };
+    selected_heap_size(kind, heap_size, card, pc)
 }
 
 impl Kind {
@@ -381,16 +422,20 @@ fn upload_growth_allowed() -> bool {
 }
 
 fn needs_room(pool: &Pool) -> bool {
-    if pool.growth != Growth::Ready || !upload_growth_allowed() {
+    needs_room_for(&pool.heaps, pool.growth, upload_growth_allowed(), most_bytes(Kind::Upload))
+}
+
+fn needs_room_for<H>(heaps: &[Option<Heap<H>>], growth: Growth, allowed: bool, chunk: u64) -> bool {
+    if growth != Growth::Ready || !allowed || chunk == 0 {
         return false;
     }
     let mut chunks = 0u64;
-    for h in pool.heaps.iter().flatten() {
-        if h.free_bytes < MOST {
+    for h in heaps.iter().flatten() {
+        if h.free_bytes < chunk {
             continue;
         }
         for &n in h.free.values() {
-            chunks += n / MOST;
+            chunks += n / chunk;
             if chunks >= 2 {
                 return false;
             }
@@ -586,7 +631,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     let make = || {
         let made = grow(device, kind, len)?;
-        let ahead = one && kind == Kind::Upload && heap_size_of(kind) - len < 2 * MOST;
+        let ahead = one
+            && kind == Kind::Upload
+            && heap_size_of(kind).saturating_sub(len) < 2 * most_bytes(kind);
         Some((made, ahead))
     };
     let (piece, ahead) = take_or_grow(kind, one, available, make)?;
@@ -1036,7 +1083,7 @@ mod tests {
         assert!(!Kind::Upload.on_card() && !Kind::ReadBack.on_card() && !Kind::Shared.on_card());
         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
         assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
-        assert_eq!(selected_heap_size(Kind::Card, heap_size, None), heap_size());
+        assert_eq!(selected_heap_size(Kind::Card, heap_size, None, None), heap_size());
         // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
         assert!(heap_size() == HEAP || heap_size() == SMALL_CARD_HEAP);
         // The fixed chunks (a structure's 64 KiB tile, the positions' pool's 1 MiB) fit,
@@ -1064,7 +1111,7 @@ mod tests {
             for (tight, count) in [(true, 4), (false, 8)] {
                 // Neither the general card override nor adapter sizing should
                 // replace the latched geometry budget and chunk size.
-                let size = selected_heap_size_with(kind, || unreachable!(), Some(HEAP), || (chunk, tight));
+                let size = selected_heap_size_with(kind, || unreachable!(), Some(HEAP), Some(HEAP), || (chunk, tight));
                 assert_eq!(size, count * chunk);
                 assert!(size <= MOST && size.is_multiple_of(STEP));
             }
@@ -1101,19 +1148,33 @@ mod tests {
     fn buffer_heap_override_preserves_placement_and_other_pools() {
         for (dedicated, system) in [(0, HEAP), (8 << 30, 64 << 20), (12 << 30, HEAP)] {
             let automatic = heap_size_for(dedicated);
-            for (raw, mb) in [(" 32 ", 32), ("64", 64), ("128", 128)] {
+            for (raw, mb) in [(" 16 ", 16), (" 32 ", 32), ("64", 64), ("128", 128)] {
                 let card = card_heap_override(raw);
                 assert_eq!(card, Some(mb << 20));
-                let size = selected_heap_size(Kind::Card, || panic!("no adapter query needed"), card);
+                let size = selected_heap_size(Kind::Card, || panic!("no adapter query needed"), card, None);
                 assert_eq!(size, mb << 20);
-                assert!(size >= MOST && size.is_multiple_of(STEP));
-                assert_eq!(selected_heap_size(Kind::CardTilesFixed, || unreachable!(), card), FIXED_TILE_HEAP);
+                assert!(size.is_multiple_of(STEP));
+                assert_eq!(most_bytes_for(size), MOST.min(mb << 20));
+                assert_eq!(selected_heap_size(Kind::CardTilesFixed, || unreachable!(), card, None), FIXED_TILE_HEAP);
                 for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
-                    assert_eq!(selected_heap_size(kind, || automatic, card), system);
+                    assert_eq!(selected_heap_size(kind, || automatic, card, None), system);
+                }
+
+                let pc = pc_heap_override(raw);
+                assert_eq!(pc, Some(mb << 20));
+                assert_eq!(selected_heap_size(Kind::Card, || automatic, None, pc), automatic);
+                assert_eq!(selected_heap_size(Kind::CardTilesFixed, || unreachable!(), None, pc), FIXED_TILE_HEAP);
+                for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+                    assert_eq!(
+                        selected_heap_size(kind, || panic!("no adapter query needed"), None, pc),
+                        mb << 20
+                    );
                 }
             }
         }
+        assert_eq!(card_heap_override("16"), Some(16 << 20));
         assert_eq!(card_heap_override("32"), Some(MOST));
+        assert_eq!(pc_heap_override("16"), Some(16 << 20));
     }
 
     #[test]
@@ -1158,14 +1219,36 @@ mod tests {
 
     #[test]
     fn unsafe_or_invalid_buffer_heap_sizes_keep_automatic_sizing() {
-        for raw in ["", "0", "16", "31", "33", "129", "-32", "32MB", "18446744073709551616"] {
+        for raw in ["", "0", "8", "15", "17", "31", "33", "129", "-32", "32MB", "18446744073709551616"] {
             let card = card_heap_override(raw);
+            let pc = pc_heap_override(raw);
             assert_eq!(card, None);
+            assert_eq!(pc, None);
             for dedicated in [0, 6 << 30, 12 << 30] {
                 let auto = heap_size_for(dedicated);
-                assert_eq!(selected_heap_size(Kind::Card, || auto, card), auto);
+                assert_eq!(selected_heap_size(Kind::Card, || auto, card, pc), auto);
+                for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+                    assert_eq!(selected_heap_size(kind, || auto, card, pc), auto.max(64 << 20));
+                }
             }
         }
+    }
+
+    #[test]
+    fn needs_room_respects_lowered_16_mib_pc_upload_heap() {
+        let free16 = || {
+            Some(Heap {
+                heap: (),
+                size: 16 << 20,
+                free: BTreeMap::from([(0, 16 << 20)]),
+                free_bytes: 16 << 20,
+                empty_since: None,
+            })
+        };
+        let chunk = most_bytes_for(16 << 20);
+        assert_eq!(chunk, 16 << 20);
+        assert!(needs_room_for(&[free16()], Growth::Ready, true, chunk));
+        assert!(!needs_room_for(&[free16(), free16()], Growth::Ready, true, chunk));
     }
 
     #[test]
@@ -1288,7 +1371,7 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > most_bytes(kind) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -1390,10 +1473,13 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    if len == 0 || !len.is_multiple_of(STEP) {
         return None;
     }
     let kind = fixed_kind(kind, pool, len);
+    if len > most_bytes(kind) {
+        return None;
+    }
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })

@@ -954,16 +954,42 @@ fn pooled(n: usize) -> Vec<u8> {
 /// Maximum total capacity (64 MiB) and single-buffer ceiling retained in [`POOL`].
 const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
 
+/// Parses `LARP_SNAPSHOT_POOL_MB` (`0..=64` MiB). Unset or invalid keeps
+/// [`SNAPSHOT_POOL_KEPT`] so default behavior is unchanged; smaller values
+/// reduce idle CPU snapshot buffers retained in host RAM.
+fn parse_snapshot_pool_bytes(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&mb| mb <= (SNAPSHOT_POOL_KEPT >> 20))
+        .map_or(SNAPSHOT_POOL_KEPT, |mb| mb << 20)
+}
+
+fn snapshot_pool_kept() -> usize {
+    static KEPT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| {
+        let bytes = parse_snapshot_pool_bytes(std::env::var("LARP_SNAPSHOT_POOL_MB").ok().as_deref());
+        if bytes != SNAPSHOT_POOL_KEPT {
+            tracing::info!(
+                snapshot_pool_mb = bytes >> 20,
+                "shadow: snapshot pool ceiling set via LARP_SNAPSHOT_POOL_MB"
+            );
+        }
+        bytes
+    })
+}
+
 /// Returns a snapshot buffer to the pool: refuses zero-capacity buffers and
-/// single buffers larger than [`SNAPSHOT_POOL_KEPT`], keeps at most 8 buffers
-/// totaling at most [`SNAPSHOT_POOL_KEPT`] bytes, and drops evictions outside
-/// [`POOL`]'s lock.
+/// single buffers larger than the active cap, keeps at most 8 buffers totaling
+/// at most the cap, and drops evictions outside [`POOL`]'s lock.
 fn give_back(v: Vec<u8>) {
-    if v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT {
+    give_back_into(&POOL, v, snapshot_pool_kept());
+}
+
+fn give_back_into(target: &Mutex<Vec<Vec<u8>>>, v: Vec<u8>, limit: usize) {
+    if limit == 0 || v.capacity() == 0 || v.capacity() > limit {
         return;
     }
     let dropped = {
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = target.lock().unwrap_or_else(|e| e.into_inner());
         pool.push(v);
         pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
         let mut dropped = if pool.len() > 8 {
@@ -975,7 +1001,7 @@ fn give_back(v: Vec<u8>) {
         let mut i = 0;
         while i < pool.len() {
             let next = total.saturating_add(pool[i].capacity());
-            if next <= SNAPSHOT_POOL_KEPT {
+            if next <= limit {
                 total = next;
                 i += 1;
             } else {
@@ -7488,6 +7514,31 @@ mod snapshot_pool_tests {
         assert_eq!(POOL.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
         drop(reused);
         let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    #[test]
+    fn snapshot_pool_mb_parser_keeps_default_and_enforces_lowered_limit() {
+        assert_eq!(parse_snapshot_pool_bytes(None), SNAPSHOT_POOL_KEPT);
+        assert_eq!(parse_snapshot_pool_bytes(Some("")), SNAPSHOT_POOL_KEPT);
+        assert_eq!(parse_snapshot_pool_bytes(Some("bad")), SNAPSHOT_POOL_KEPT);
+        assert_eq!(parse_snapshot_pool_bytes(Some("65")), SNAPSHOT_POOL_KEPT);
+        assert_eq!(parse_snapshot_pool_bytes(Some("0")), 0);
+        assert_eq!(parse_snapshot_pool_bytes(Some(" 16 ")), 16 << 20);
+        assert_eq!(parse_snapshot_pool_bytes(Some("64")), SNAPSHOT_POOL_KEPT);
+
+        let local = Mutex::new(Vec::new());
+        give_back_into(&local, Vec::with_capacity(4 << 20), 0);
+        assert!(local.lock().unwrap().is_empty());
+
+        let cap = 16 << 20;
+        give_back_into(&local, Vec::with_capacity(cap + 4096), cap);
+        assert!(local.lock().unwrap().is_empty());
+        for _ in 0..3 {
+            give_back_into(&local, Vec::with_capacity(7 << 20), cap);
+        }
+        let guard = local.lock().unwrap();
+        assert_eq!(guard.len(), 2);
+        assert!(guard.iter().map(Vec::capacity).sum::<usize>() <= cap);
     }
 }
 

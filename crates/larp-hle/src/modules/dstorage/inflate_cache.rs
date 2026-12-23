@@ -176,15 +176,19 @@ pub(super) fn release_decoded() {
     }
 }
 
-fn shard(key: &Key) -> &'static Mutex<Shard> {
-    let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
+fn shard_index(key: &Key) -> usize {
     let seed = match key.source {
         Source::File {
             generation, offset, ..
         } => offset ^ generation.wrapping_mul(0x9e3779b97f4a7c15),
         Source::Memory(bytes) => u64::from_le_bytes(bytes[..8].try_into().unwrap()),
     };
-    &shards[(seed.wrapping_mul(0x9e3779b97f4a7c15) >> 60) as usize]
+    (seed.wrapping_mul(0x9e3779b97f4a7c15) >> 60) as usize
+}
+
+fn shard(key: &Key) -> &'static Mutex<Shard> {
+    let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
+    &shards[shard_index(key)]
 }
 
 fn count(hit: bool, size: usize, memory: bool) {
@@ -256,6 +260,38 @@ pub(super) struct Miss(Option<(Key, usize)>);
 /// path and object address. Memory sources can be overwritten between reads.
 pub(super) fn lookup(request: &Request) -> Lookup {
     lookup_with_limit(request, budget())
+}
+
+/// Fast non-I/O check: whether a file-backed plain-zlib request is currently
+/// present in the decoded RAM working set. Safe to call while holding the
+/// scheduler lock (`CACHE` shards never lock the scheduler) and does not
+/// mutate LRU reference bits or stats counters.
+pub(super) fn is_cached(request: &Request) -> bool {
+    if request.options != ZLIB {
+        return false;
+    }
+    let size = request.destination_size;
+    if size < 4096 || size as usize > MAX_RECORD_BYTES || request.source_size == 0 || request.source.is_null() {
+        return false;
+    }
+    let Some(shards) = CACHE.get() else {
+        return false;
+    };
+    // SAFETY: file-backed request; `QueuedRequest` holds a reference until completion.
+    let file = unsafe { &*request.source.cast::<super::Instance<super::File>>() };
+    let key = Key {
+        source: Source::File {
+            generation: file.state.generation,
+            offset: request.offset,
+            bytes: request.source_size,
+        },
+        size,
+    };
+    shards[shard_index(&key)]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .data
+        .contains_key(&key)
 }
 
 fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
@@ -1251,5 +1287,41 @@ pub(super) mod tests {
         }
         assert_ne!(original, other);
         assert_ne!(original, key(2));
+    }
+
+    #[test]
+    fn is_cached_reports_cached_file_zlib_without_mutating_lru_or_stats() {
+        let stream = compressed(8192);
+        let path = std::env::temp_dir().join(format!("larp-zlib-iscached-{}.rpf", std::process::id()));
+        std::fs::write(&path, &stream).unwrap();
+        let handle = std::fs::File::open(&path).unwrap();
+        let file = Instance {
+            base: Object::new("dstorage file", &FILE_VTABLE),
+            refs: std::sync::atomic::AtomicU32::new(1),
+            state: File::new(handle, None),
+        };
+        let mut out = vec![0u8; 8192];
+        let req = Request {
+            options: ZLIB,
+            source: std::ptr::from_ref(&file).cast(),
+            offset: 0,
+            source_size: stream.len() as u32,
+            destination_size: 8192,
+            intermediate_size: 0,
+            destination: out.as_mut_ptr().cast(),
+            _page_offset: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert!(!is_cached(&req));
+        LIMIT.set(Some(MIB));
+        assert!(execute(&req, Some(&Destination::Title)).is_ok());
+        LIMIT.set(None);
+        assert!(is_cached(&req));
+        assert!(!is_cached(&Request { offset: 4096, ..req }));
+        assert!(!is_cached(&Request { options: ZLIB | MEMORY_SOURCE, ..req }));
+        assert!(!is_cached(&Request { options: ZLIB | super::super::BCPACK, ..req }));
+        drop(file);
+        std::fs::remove_file(path).unwrap();
     }
 }

@@ -5533,6 +5533,38 @@ const SCRATCH_FIRST: u64 = 256 << 10;
 const SPARE_MOST: u64 = 64 << 20;
 const SPARE_MOST_TIGHT: u64 = 32 << 20;
 
+/// Parses `LARP_SCRATCH_SPARE_MB` (`0..=64` MiB). Unset or invalid returns
+/// `None` so automatic [`SPARE_MOST`] / [`SPARE_MOST_TIGHT`] sizing stays
+/// unchanged; smaller values reduce idle list-scratch upload memory held in
+/// host PC RAM / BAR VRAM.
+fn parse_scratch_spare_bytes(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb <= (SPARE_MOST >> 20))
+        .map(|mb| mb << 20)
+}
+
+fn scratch_spare_override() -> Option<u64> {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let bytes = parse_scratch_spare_bytes(std::env::var("LARP_SCRATCH_SPARE_MB").ok().as_deref());
+        if let Some(bytes) = bytes {
+            tracing::info!(
+                scratch_spare_mb = bytes >> 20,
+                "list scratch: spare upload cap set via LARP_SCRATCH_SPARE_MB"
+            );
+        }
+        bytes
+    })
+}
+
+fn scratch_spare_cap_for(tight: bool, override_bytes: Option<u64>) -> u64 {
+    override_bytes.unwrap_or(if tight { SPARE_MOST_TIGHT } else { SPARE_MOST })
+}
+
+fn scratch_spare_cap(tight: bool) -> u64 {
+    scratch_spare_cap_for(tight, scratch_spare_override())
+}
+
 /// Initial slab size for `HostList::card_constants` (`256 KiB`), avoiding a
 /// permanent 1 MiB per-list allocation for lists with a few constant copies.
 const CARD_CONST_FIRST: u64 = 256 << 10;
@@ -5777,9 +5809,13 @@ impl<T> Spare<T> {
         Self::with_budget(is_card, false)
     }
 
+    #[cfg(test)]
     fn with_budget(is_card: fn(&T) -> bool, tight: bool) -> Self {
+        Self::with_cap(is_card, if tight { SPARE_MOST_TIGHT } else { SPARE_MOST })
+    }
+
+    fn with_cap(is_card: fn(&T) -> bool, cap: u64) -> Self {
         // Preallocate both stacks so returns never grow them under the lock.
-        let cap = if tight { SPARE_MOST_TIGHT } else { SPARE_MOST };
         Spare {
             first: Vec::with_capacity((cap / SCRATCH_FIRST) as usize),
             full: Vec::with_capacity((cap / SCRATCH_CHUNK) as usize),
@@ -5992,8 +6028,12 @@ fn trim_bind_on_worker(pressure: TrimPressure) {
 }
 
 /// Scratch chunks no list holds.
-static SPARE: std::sync::LazyLock<Mutex<Spare<Chunk>>> =
-    std::sync::LazyLock::new(|| Mutex::new(Spare::with_budget(|c: &Chunk| c.card, crate::cardmem::tight_budget())));
+static SPARE: std::sync::LazyLock<Mutex<Spare<Chunk>>> = std::sync::LazyLock::new(|| {
+    Mutex::new(Spare::with_cap(
+        |c: &Chunk| c.card,
+        scratch_spare_cap(crate::cardmem::tight_budget()),
+    ))
+});
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -6036,7 +6076,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// without the pool.
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if !chunks.is_empty() {
-        let cap = if crate::cardmem::tight_budget() { SPARE_MOST_TIGHT } else { SPARE_MOST };
+        let cap = scratch_spare_cap(crate::cardmem::tight_budget());
         SPARE.lock().unwrap_or_else(|e| e.into_inner()).cap = cap;
         give_chunks_to(chunks, &SPARE, &ALIVE);
     }
@@ -6376,6 +6416,28 @@ mod scratch_pool_tests {
         for (i, expected) in [(1, full), (2, SPARE_MOST), (3, full), (4, SPARE_MOST)] {
             assert_eq!(alive[i].load(Ordering::Relaxed), expected);
         }
+    }
+
+    #[test]
+    fn scratch_spare_mb_parser_keeps_automatic_defaults_and_applies_opt_in_cap() {
+        assert_eq!(parse_scratch_spare_bytes(None), None);
+        assert_eq!(parse_scratch_spare_bytes(Some("")), None);
+        assert_eq!(parse_scratch_spare_bytes(Some("abc")), None);
+        assert_eq!(parse_scratch_spare_bytes(Some("65")), None);
+        assert_eq!(parse_scratch_spare_bytes(Some("0")), Some(0));
+        assert_eq!(parse_scratch_spare_bytes(Some(" 16 ")), Some(16 << 20));
+        assert_eq!(parse_scratch_spare_bytes(Some("64")), Some(SPARE_MOST));
+
+        assert_eq!(scratch_spare_cap_for(false, None), SPARE_MOST);
+        assert_eq!(scratch_spare_cap_for(true, None), SPARE_MOST_TIGHT);
+        assert_eq!(scratch_spare_cap_for(false, Some(8 << 20)), 8 << 20);
+        assert_eq!(scratch_spare_cap_for(true, Some(8 << 20)), 8 << 20);
+
+        let mut pool = Spare::with_cap(|_: &u64| false, 8 << 20);
+        let mut returned = vec![(1, SCRATCH_CHUNK), (2, SCRATCH_CHUNK), (3, SCRATCH_CHUNK)];
+        pool.give(&mut returned);
+        assert_eq!(pool.bytes, 8 << 20);
+        assert_eq!(returned.len(), 1);
     }
 }
 

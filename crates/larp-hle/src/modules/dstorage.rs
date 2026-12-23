@@ -37,6 +37,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 mod inflate_cache;
+mod readcache;
 mod scratch;
 mod stats;
 mod store;
@@ -158,11 +159,21 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(archive = basename(&name), %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    tracing::debug!(archive = basename(&name), iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let seeks = elevator_on().then(|| seek_penalty(&file)).flatten();
+    let hdd = elevator_on() && seeks != Some(false);
+    tracing::debug!(
+        archive = basename(&name),
+        iid = iid_text(iid),
+        seek_penalty = ?seeks,
+        "dstorage: file opened"
+    );
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, id));
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File::new_with_hdd(file, id, hdd),
+    );
     put(out, file)
 }
 
@@ -309,13 +320,21 @@ struct File {
     #[cfg(test)]
     readers: Mutex<Vec<std::fs::File>>,
     no_readers: AtomicBool,
+    /// Whether the underlying drive incurs a seek penalty (queried only when
+    /// `LARP_DSTORAGE_ELEVATOR=1`; `false` otherwise).
+    hdd: bool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
 }
 
 impl File {
+    #[cfg(test)]
     fn new(file: std::fs::File, id: Option<store::FileId>) -> Self {
+        Self::new_with_hdd(file, id, false)
+    }
+
+    fn new_with_hdd(file: std::fs::File, id: Option<store::FileId>, hdd: bool) -> Self {
         static NEXT_OPEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             generation: NEXT_OPEN.fetch_add(1, Ordering::Relaxed),
@@ -325,6 +344,7 @@ impl File {
             #[cfg(test)]
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
+            hdd,
             id,
         }
     }
@@ -363,6 +383,81 @@ impl File {
         // SAFETY: freshly opened handle owned exclusively by this `File`.
         Some(unsafe { std::fs::File::from_raw_handle(handle) })
     }
+}
+
+/// Whether the drive under `file` pays for seeks (a spinning disk), queried
+/// only when `LARP_DSTORAGE_ELEVATOR=1`. `None` if the host can't tell.
+fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING,
+        VOLUME_NAME_GUID,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+        STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    };
+    // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
+    let mut path = vec![0u16; 512];
+    loop {
+        // SAFETY: `path` holds `path.len()` characters.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                path.as_mut_ptr(),
+                path.len() as u32,
+                VOLUME_NAME_GUID,
+            )
+        } as usize;
+        match n {
+            0 => return None,
+            n if n >= path.len() => path.resize(n + 1, 0),
+            n => break path.truncate(n),
+        }
+    }
+    let end = path.iter().enumerate().filter(|&(_, &c)| c == u16::from(b'\\')).nth(3)?.0;
+    path.truncate(end);
+    path.push(0);
+    // SAFETY: a NUL-terminated path; no access is asked, only queries.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
+    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut size = 0u32;
+    // SAFETY: both buffers are the sizes passed; the call is synchronous.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            (&raw mut answer).cast(),
+            size_of_val(&answer) as u32,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -485,6 +580,27 @@ impl Destinations {
         }
     }
 
+    fn remove_at(&mut self, mut idx: usize) {
+        // Removing an element from a group shrinks its member set while
+        // keeping its conservative `[min_start, max_end)` bounds sound.
+        for i in 0..self.groups.len() {
+            if idx < self.groups[i].count {
+                self.groups[i].count -= 1;
+                self.len -= 1;
+                if self.groups[i].count == 0 {
+                    let was_last = i + 1 == self.groups.len();
+                    self.groups.remove(i);
+                    if was_last {
+                        self.tail_room = 0;
+                    }
+                }
+                return;
+            }
+            idx -= self.groups[i].count;
+        }
+        debug_assert!(false, "Destinations::remove_at index out of bounds");
+    }
+
     fn clear(&mut self) {
         self.groups.clear();
         self.len = 0;
@@ -567,6 +683,15 @@ struct Lanes {
     burst_threshold: Option<usize>,
     /// Threads currently waiting on `Scheduler::finished` (`queue` full / `close_lane`).
     finished_waiters: usize,
+    /// Currently running HDD-miss jobs (`LARP_DSTORAGE_ELEVATOR=1`).
+    hdd_in_flight: usize,
+    /// Currently running HDD-miss jobs per source file pointer.
+    hdd_files_in_flight: HashMap<usize, usize>,
+    /// C-SCAN elevator head position (source file pointer + end offset of last HDD miss).
+    last_hdd_file: usize,
+    last_hdd_offset: u64,
+    /// Total active worker threads (used to size `max_hdd_in_flight`).
+    worker_count: usize,
 }
 
 /// A queue's requests in the scheduler.
@@ -615,6 +740,9 @@ struct Job {
     staging: u64,
     queued: Stamp,
     boost: ReadBoost,
+    is_hdd_miss: bool,
+    hdd_file_ptr: usize,
+    hint_end_block: Option<u64>,
 }
 
 // SAFETY: as for `Lane`.
@@ -731,10 +859,16 @@ fn scheduler() -> Option<&'static Scheduler> {
                 busy_primaries: 0,
                 burst_threshold: None,
                 finished_waiters: 0,
+                hdd_in_flight: 0,
+                hdd_files_in_flight: HashMap::new(),
+                last_hdd_file: 0,
+                last_hdd_offset: 0,
+                worker_count: 4,
             }),
             work: Condvar::new(),
             finished: Condvar::new(),
         });
+        let _ = elevator_on();
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let ecores = crate::modules::placement::background_ecores_count();
         let explicit = std::env::var("LARP_DSTORAGE_WORKERS")
@@ -773,6 +907,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             let mut lanes = scheduler.lock();
             lanes.primary_workers = started;
             lanes.burst_threshold = (burst_started > 0).then_some((started * 2).max(4));
+            lanes.worker_count = (started + burst_started).max(1);
         }
         tracing::info!(
             workers = started,
@@ -807,9 +942,149 @@ impl Scheduler {
 }
 
 /// Keeps file-backed BCPack and large plain zlib results in the cache
-/// directory across runs ([`store`]).
+/// directory across runs ([`store`]), and optionally raw read-through blocks
+/// beside it ([`readcache`], or `LARP_READ_CACHE_DIR`).
 pub fn use_cache(dir: std::path::PathBuf) {
+    let readcache_dir = dir
+        .parent()
+        .map_or_else(|| dir.join("readcache"), |parent| parent.join("readcache"));
+    readcache::open(readcache_dir);
     store::open(dir);
+}
+
+const ELEVATOR_WINDOW: usize = 128;
+const ELEVATOR_STARVE_AGE: Duration = Duration::from_millis(100);
+const HINT_BLOCK: u64 = 64 << 10;
+const HINT_MAX_SPAN_BLOCKS: u64 = 16;
+const HINT_MAX_GAP_BLOCKS: u64 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadKind {
+    Fast,
+    HddMiss,
+}
+
+fn parse_elevator(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|raw| {
+        let v = raw.to_string_lossy();
+        let v = v.trim();
+        v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Strictly opt-in (`LARP_DSTORAGE_ELEVATOR=1`, OFF by default).
+fn elevator_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_elevator(std::env::var_os("LARP_DSTORAGE_ELEVATOR").as_deref());
+        if on {
+            tracing::info!(
+                "dstorage: LARP_DSTORAGE_ELEVATOR=1, SSD fast-lane, HDD C-SCAN elevator, and batch span hints enabled"
+            );
+        }
+        on
+    })
+}
+
+fn is_hdd_file(request: &Request) -> bool {
+    let Some(file) = request.file_source() else {
+        return false;
+    };
+    // SAFETY: `file_source()` guarantees a file-backed request and
+    // `QueuedRequest` holds a reference on it until completion.
+    unsafe { &*file }.state.hdd
+}
+
+fn file_key_and_size(request: &Request) -> Option<(u64, u64)> {
+    file_id(request).map(store::FileId::read_cache_key)
+}
+
+fn classify_request(request: &Request) -> ReadKind {
+    if request.options & MEMORY_SOURCE != 0 || !is_hdd_file(request) {
+        return ReadKind::Fast;
+    }
+    if inflate_cache::is_cached(request) {
+        return ReadKind::Fast;
+    }
+    if store::is_cached(request, file_id(request)) {
+        return ReadKind::Fast;
+    }
+    if readcache::on()
+        && let Some((key, size)) = file_key_and_size(request)
+        && readcache::is_cached(key, size, request.offset, request.source_size as usize)
+    {
+        return ReadKind::Fast;
+    }
+    ReadKind::HddMiss
+}
+
+fn batch_limit(lane: &Lane) -> usize {
+    let Some(&(first_seq, ..)) = lane.reads.front() else {
+        return 0;
+    };
+    let max_scan = lane.reads.len().min(ELEVATOR_WINDOW);
+    let Some(barrier_seq) = lane
+        .statuses
+        .iter()
+        .find(|&&(s, _)| s > first_seq)
+        .map(|&(s, _)| s)
+    else {
+        return max_scan;
+    };
+    lane.reads
+        .iter()
+        .take(max_scan)
+        .take_while(|(seq, ..)| *seq < barrier_seq)
+        .count()
+}
+
+fn compute_batch_hint_end_block(
+    chosen: &Request,
+    remaining_same_file: impl Iterator<Item = (u64, u32)>,
+) -> Option<u64> {
+    if chosen.source_size == 0 || chosen.options & MEMORY_SOURCE != 0 {
+        return None;
+    }
+    let chosen_end_byte = chosen.offset.checked_add(u64::from(chosen.source_size))?;
+    let chosen_start_block = chosen.offset / HINT_BLOCK;
+    let chosen_end_block = (chosen_end_byte - 1) / HINT_BLOCK;
+    let window_limit = chosen_start_block.saturating_add(HINT_MAX_SPAN_BLOCKS - 1);
+    if chosen_end_block >= window_limit {
+        return None;
+    }
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for (offset, size) in remaining_same_file {
+        if size == 0 || offset < chosen.offset {
+            continue;
+        }
+        let Some(end_byte) = offset.checked_add(u64::from(size)) else {
+            continue;
+        };
+        let b_start = offset / HINT_BLOCK;
+        if b_start > window_limit {
+            continue;
+        }
+        let b_end = ((end_byte - 1) / HINT_BLOCK).min(window_limit);
+        ranges.push((b_start, b_end));
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    ranges.sort_unstable();
+    let mut cur_end = chosen_end_block;
+    for (b_start, b_end) in ranges {
+        if b_start <= cur_end.saturating_add(HINT_MAX_GAP_BLOCKS) {
+            if b_end > cur_end {
+                cur_end = b_end;
+            }
+        } else {
+            break;
+        }
+    }
+    (cur_end > chosen_end_block).then_some(cur_end)
 }
 
 /// Requests waiting for a worker and running, over every queue.
@@ -946,7 +1221,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
             current = priority;
         }
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = execute_with_hint(&job.request, job.into.as_ref(), job.hint_end_block);
         // Only the shared-core starvation escape ends here. On larger hosts
         // both leading primaries keep their boost through staging and landing.
         if !allow_above_normal && adaptive && current > base && current > THREAD_PRIORITY_NORMAL
@@ -1027,6 +1302,13 @@ impl Lanes {
     /// until in-flight staging drains enough for the blocked winner (or
     /// `staged == 0` for oversized requests).
     fn start_read(&mut self, burst: bool, guard: bool) -> Option<Job> {
+        if elevator_on() {
+            return self.start_elevator_with(burst, guard, readcache::on(), classify_request);
+        }
+        self.start_baseline(burst, guard)
+    }
+
+    fn start_baseline(&mut self, burst: bool, guard: bool) -> Option<Job> {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
@@ -1110,6 +1392,273 @@ impl Lanes {
             staging,
             queued: submitted.stamp,
             boost: ReadBoost::for_read(burst, remaining + 1, class, submitted.at.elapsed(), stream_yield, guard),
+            is_hdd_miss: false,
+            hdd_file_ptr: 0,
+            hint_end_block: None,
+        })
+    }
+
+    fn cscan_key(&self, req: &Request, idx: usize) -> (u8, u8, usize, u64, usize) {
+        let file_ptr = req.source as usize;
+        let file_busy = u8::from(
+            self.hdd_files_in_flight
+                .get(&file_ptr)
+                .copied()
+                .unwrap_or(0)
+                > 0,
+        );
+        let tier = if file_ptr == self.last_hdd_file {
+            if req.offset >= self.last_hdd_offset {
+                0
+            } else {
+                1
+            }
+        } else if file_ptr > self.last_hdd_file {
+            2
+        } else {
+            3
+        };
+        (file_busy, tier, file_ptr, req.offset, idx)
+    }
+
+    /// Opt-in SSD fast-lane + HDD C-SCAN elevator scheduler (`LARP_DSTORAGE_ELEVATOR=1`).
+    fn start_elevator_with(
+        &mut self,
+        burst: bool,
+        guard: bool,
+        enable_hint: bool,
+        classify: impl Fn(&Request) -> ReadKind,
+    ) -> Option<Job> {
+        let clock = self.clock;
+        let staged = self.staged;
+        let staging = self.staging;
+        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
+        let max_hdd_in_flight = self.worker_count.saturating_sub(1).clamp(1, 2);
+
+        let mut ordered_lanes: Vec<((bool, (u64, usize, u64, u64)), u64, u64)> = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let (seq, req, ..) = l.reads.front()?;
+                let order = (l.bypasses < MAX_HOL_BYPASS, key(l, *seq));
+                Some((order, id, staging_bytes(req)))
+            })
+            .collect();
+        if ordered_lanes.is_empty() {
+            return None;
+        }
+        ordered_lanes.sort_unstable_by_key(|&(k, ..)| k);
+
+        let ((can_bypass, _), winner_id, winner_staging) = ordered_lanes[0];
+        let mut chosen: Option<(u64, usize, ReadKind, usize)> = None;
+        let mut bypassed_key: Option<(u64, usize, u64, u64)> = None;
+
+        if fits(winner_staging) {
+            let lane = &self.lanes[&winner_id];
+            let limit = batch_limit(lane);
+
+            // Anti-starvation guard: prioritize aged `reads[0]` unless HDD cap blocks it.
+            let front_aged = lane
+                .reads
+                .front()
+                .is_some_and(|(_, _, submitted, _)| submitted.at.elapsed() >= ELEVATOR_STARVE_AGE);
+            if front_aged {
+                let front_kind = classify(&lane.reads[0].1);
+                if front_kind == ReadKind::Fast || self.hdd_in_flight < max_hdd_in_flight {
+                    chosen = Some((winner_id, 0, front_kind, limit));
+                }
+            }
+
+            if chosen.is_none() {
+                // Step A: fast-lane scan in winning lane (`0..limit`), while tracking
+                // the best C-SCAN HDD candidate in the same single pass.
+                let mut best_hdd: Option<((u8, u8, usize, u64, usize), usize)> = None;
+                for idx in 0..limit {
+                    let req = &lane.reads[idx].1;
+                    if !fits(staging_bytes(req)) {
+                        continue;
+                    }
+                    match classify(req) {
+                        ReadKind::Fast => {
+                            chosen = Some((winner_id, idx, ReadKind::Fast, limit));
+                            break;
+                        }
+                        ReadKind::HddMiss => {
+                            if self.hdd_in_flight < max_hdd_in_flight {
+                                let ck = self.cscan_key(req, idx);
+                                if best_hdd.is_none_or(|(best_k, _)| ck < best_k) {
+                                    best_hdd = Some((ck, idx));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Step B: if no fast-lane job in winning lane, apply HDD cap or pick C-SCAN HDD.
+                if chosen.is_none() {
+                    if self.hdd_in_flight >= max_hdd_in_flight {
+                        // Look for any fitting fast-lane job in other lanes before waiting.
+                        'other_lanes: for &(_, other_id, _) in &ordered_lanes[1..] {
+                            let other = &self.lanes[&other_id];
+                            let other_limit = batch_limit(other);
+                            for idx in 0..other_limit {
+                                let req = &other.reads[idx].1;
+                                if fits(staging_bytes(req)) && classify(req) == ReadKind::Fast {
+                                    chosen = Some((other_id, idx, ReadKind::Fast, other_limit));
+                                    break 'other_lanes;
+                                }
+                            }
+                        }
+                        if chosen.is_none() {
+                            self.starved = true;
+                            self.publish_pressure();
+                            return None;
+                        }
+                    } else if let Some((_, hdd_idx)) = best_hdd {
+                        chosen = Some((winner_id, hdd_idx, ReadKind::HddMiss, limit));
+                    }
+                }
+            }
+        } else {
+            // Staging HoL gate: preserve baseline MAX_HOL_BYPASS fairness.
+            if !can_bypass {
+                stats::capped_probe();
+                self.starved = true;
+                self.publish_pressure();
+                stats::refused();
+                return None;
+            }
+            let mut saw_hdd_capped = false;
+            // Prefer a fitting fast-lane bypass across all lanes first.
+            'fast_bypass: for &((_, lk), lid, _) in &ordered_lanes {
+                let l = &self.lanes[&lid];
+                let limit = batch_limit(l);
+                for idx in 0..limit {
+                    let req = &l.reads[idx].1;
+                    if fits(staging_bytes(req)) && classify(req) == ReadKind::Fast {
+                        chosen = Some((lid, idx, ReadKind::Fast, limit));
+                        bypassed_key = Some(lk);
+                        break 'fast_bypass;
+                    }
+                }
+            }
+            if chosen.is_none() {
+                for &((_, lk), lid, _) in &ordered_lanes {
+                    let l = &self.lanes[&lid];
+                    let limit = batch_limit(l);
+                    let mut best_hdd: Option<((u8, u8, usize, u64, usize), usize)> = None;
+                    for idx in 0..limit {
+                        let req = &l.reads[idx].1;
+                        if !fits(staging_bytes(req)) {
+                            continue;
+                        }
+                        if classify(req) == ReadKind::HddMiss {
+                            if self.hdd_in_flight >= max_hdd_in_flight {
+                                saw_hdd_capped = true;
+                                continue;
+                            }
+                            let ck = self.cscan_key(req, idx);
+                            if best_hdd.is_none_or(|(best_k, _)| ck < best_k) {
+                                best_hdd = Some((ck, idx));
+                            }
+                        }
+                    }
+                    if let Some((_, hdd_idx)) = best_hdd {
+                        chosen = Some((lid, hdd_idx, ReadKind::HddMiss, limit));
+                        bypassed_key = Some(lk);
+                        break;
+                    }
+                }
+            }
+            if chosen.is_none() {
+                self.starved = true;
+                self.publish_pressure();
+                if !saw_hdd_capped {
+                    stats::refused();
+                }
+                return None;
+            }
+        }
+
+        let (id, chosen_idx, kind, limit) = chosen?;
+        if let Some(admitted) = bypassed_key {
+            for (&lid, lane) in &mut self.lanes {
+                if let Some((seq, ..)) = lane.reads.front()
+                    && (key(lane, *seq) < admitted || (lid == id && chosen_idx > 0))
+                {
+                    lane.bypasses += 1;
+                    stats::bypassed(lane.bypasses);
+                }
+            }
+        }
+
+        let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
+        let (seq, request, submitted, into) = lane.reads.remove(chosen_idx)?;
+        lane.destinations.remove_at(chosen_idx);
+        if chosen_idx == 0 {
+            if lane.bypasses >= MAX_HOL_BYPASS {
+                stats::capped_start();
+            }
+            lane.bypasses = 0;
+        }
+        let is_hdd_miss = kind == ReadKind::HddMiss;
+
+        // Step C: compute batch span hint on remaining reads in this batch for the same file.
+        let hint_end_block = if is_hdd_miss && enable_hint {
+            let remaining_limit = limit.saturating_sub(1);
+            let same_file = lane
+                .reads
+                .iter()
+                .take(remaining_limit)
+                .filter(|(_, r, ..)| r.file_source().is_some() && r.source == request.source)
+                .map(|(_, r, ..)| (r.offset, r.source_size));
+            compute_batch_hint_end_block(&request, same_file)
+        } else {
+            None
+        };
+
+        let staging = staging_bytes(&request);
+        lane.running.insert(seq, request.address_destination());
+        self.staged += staging;
+        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        self.now = self.clock[class];
+        self.clock[class] += size * COST[class];
+        self.lane_now[class] = lane.clock;
+        lane.clock += size;
+
+        let hdd_file_ptr = if is_hdd_miss {
+            let ptr = request.source as usize;
+            self.hdd_in_flight += 1;
+            *self.hdd_files_in_flight.entry(ptr).or_insert(0) += 1;
+            self.last_hdd_file = ptr;
+            self.last_hdd_offset = request.offset.saturating_add(u64::from(request.source_size));
+            ptr
+        } else {
+            0
+        };
+
+        let (remaining, stream_yield) = self.publish_pressure();
+        Some(Job {
+            lane: id,
+            seq,
+            burst,
+            request,
+            into,
+            staging,
+            queued: submitted.stamp,
+            boost: ReadBoost::for_read(
+                burst,
+                remaining + 1,
+                class,
+                submitted.at.elapsed(),
+                stream_yield,
+                guard,
+            ),
+            is_hdd_miss,
+            hdd_file_ptr,
+            hint_end_block,
         })
     }
 
@@ -1122,6 +1671,16 @@ impl Lanes {
             self.busy_primaries -= 1;
         }
         self.staged -= job.staging;
+        if job.is_hdd_miss {
+            self.hdd_in_flight = self.hdd_in_flight.saturating_sub(1);
+            if let Some(count) = self.hdd_files_in_flight.get_mut(&job.hdd_file_ptr) {
+                if *count <= 1 {
+                    self.hdd_files_in_flight.remove(&job.hdd_file_ptr);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
@@ -1690,7 +2249,16 @@ fn fail_with_read(request: &Request, hr: HRESULT, why: &str, read: Option<usize>
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
+#[cfg(test)]
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+    execute_with_hint(request, into, None)
+}
+
+fn execute_with_hint(
+    request: &Request,
+    into: Option<&Destination>,
+    hint_end_block: Option<u64>,
+) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -1731,7 +2299,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             return stats::timed(Phase::Write, || {
                 into_destination(request, into, size, |out| {
                     if !out.is_empty() {
-                        read_into(request, out)?;
+                        read_into_with_hint(request, out, hint_end_block)?;
                     }
                     Ok(size)
                 })
@@ -1747,7 +2315,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            Some(read_file_bytes(request)?)
+            Some(read_file_bytes_with_hint(request, hint_end_block)?)
         } else {
             None
         };
@@ -1757,7 +2325,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                     out.copy_from_slice(data);
                     return Ok(size);
                 }
-                read_into(request, out).map(|()| size)
+                read_into_with_hint(request, out, None).map(|()| size)
             })
         })
         .map(|()| Served::Plain)
@@ -1779,7 +2347,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
+            let n = unpacked_source_with_hint(request, bc, None)
                 .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
                 .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
@@ -1796,7 +2364,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         }
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
+    let source = unpacked_source_with_hint(request, bc, hint_end_block)?;
     if let Some(miss) = miss {
         let entry = miss.serve(request, source)?;
         if let inflate_cache::Entry::Decoded(bytes) = &entry {
@@ -1846,15 +2414,10 @@ fn write_decoded(
 
 /// The store's name for a request's file (none for a memory source).
 fn file_id(request: &Request) -> Option<&store::FileId> {
-    if request.options & MEMORY_SOURCE != 0 {
-        return None;
-    }
+    let file = request.file_source()?;
     // SAFETY: a file object we created; `QueuedRequest` holds a reference on
     // it until the request finishes.
-    unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .id
-        .as_ref()
+    unsafe { &*file }.state.id.as_ref()
 }
 
 enum SourceBytes<'a> {
@@ -1875,8 +2438,17 @@ impl std::ops::Deref for SourceBytes<'_> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
+#[cfg(test)]
 fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes<'_>, HRESULT> {
-    let source = read_source(request)?;
+    unpacked_source_with_hint(request, bc, None)
+}
+
+fn unpacked_source_with_hint(
+    request: &Request,
+    bc: u8,
+    hint_end_block: Option<u64>,
+) -> Result<SourceBytes<'_>, HRESULT> {
+    let source = read_source_with_hint(request, hint_end_block)?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = Scratch::intermediate(request.intermediate_size as usize)
             .map_err(|_| fail(request, E_OUTOFMEMORY, "allocating zlib intermediate"))?;
@@ -2056,7 +2628,15 @@ fn check_file_range(request: &Request) -> Result<(), HRESULT> {
 }
 
 /// Reads `request.source`'s file for `source_size` bytes at `offset`.
+#[cfg(test)]
 fn read_file_bytes(request: &Request) -> Result<Scratch, HRESULT> {
+    read_file_bytes_with_hint(request, None)
+}
+
+fn read_file_bytes_with_hint(
+    request: &Request,
+    hint_end_block: Option<u64>,
+) -> Result<Scratch, HRESULT> {
     check_file_range(request)?;
     let size = request.source_size as usize;
     if size == 0 {
@@ -2064,13 +2644,21 @@ fn read_file_bytes(request: &Request) -> Result<Scratch, HRESULT> {
     }
     let mut bytes = Scratch::read(size)
         .map_err(|_| fail_with_read(request, E_OUTOFMEMORY, "allocating source", Some(0)))?;
-    read_into(request, &mut bytes)?;
+    read_into_with_hint(request, &mut bytes, hint_end_block)?;
     Ok(bytes)
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
+#[cfg(test)]
 fn read_source(request: &Request) -> Result<SourceBytes<'_>, HRESULT> {
+    read_source_with_hint(request, None)
+}
+
+fn read_source_with_hint(
+    request: &Request,
+    hint_end_block: Option<u64>,
+) -> Result<SourceBytes<'_>, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
@@ -2078,16 +2666,24 @@ fn read_source(request: &Request) -> Result<SourceBytes<'_>, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(SourceBytes::Memory(bytes));
     }
-    Ok(SourceBytes::Buffered(read_file_bytes(request)?))
+    Ok(SourceBytes::Buffered(read_file_bytes_with_hint(request, hint_end_block)?))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
-fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+fn read_into_with_hint(
+    request: &Request,
+    out: &mut [u8],
+    hint_end_block: Option<u64>,
+) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read");
-    stats::timed(Phase::Read, || read_from(request, out))
+    stats::timed(Phase::Read, || read_from_with_hint(request, out, hint_end_block))
 }
 
-fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+fn read_from_with_hint(
+    request: &Request,
+    out: &mut [u8],
+    hint_end_block: Option<u64>,
+) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
@@ -2095,7 +2691,20 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     }
     // SAFETY: a file object we created; the title keeps it open.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let result = read_exact_at(entry.reader(), out, request.offset);
+    let file = entry.reader();
+    if readcache::on()
+        && let Some(id) = entry.id.as_ref()
+    {
+        let (key, size) = id.read_cache_key();
+        if let Some(result) =
+            readcache::read_with_hint(key, size, file, request.offset, out, hint_end_block)
+        {
+            return result.map_err(|error| {
+                fail_with_read(request, from_win32(&error), "reading the source", Some(0))
+            });
+        }
+    }
+    let result = read_exact_at(file, out, request.offset);
     result.map_err(|(done, hr)| fail_with_read(request, hr, "reading the source", Some(done)))
 }
 
@@ -2314,6 +2923,11 @@ mod queue_tests {
             busy_primaries: 0,
             burst_threshold: Some(4),
             finished_waiters: 0,
+            hdd_in_flight: 0,
+            hdd_files_in_flight: HashMap::new(),
+            last_hdd_file: 0,
+            last_hdd_offset: 0,
+            worker_count: 4,
         }
     }
 
@@ -3783,5 +4397,442 @@ mod queue_tests {
             assert_eq!(worker.join().unwrap(), 0);
         });
         s.close_lane(1);
+    }
+
+    fn elevator_req(source: usize, offset: u64, size: u32, tag: u64, options: u64) -> Request {
+        Request {
+            options,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: size,
+            source: source as *const c_void,
+            offset,
+            source_size: size,
+            intermediate_size: 0,
+            tag,
+            name: std::ptr::null(),
+        }
+    }
+
+    /// Wraps a dummy synthetic request without ref-counting `source` (for
+    /// pure scheduler-order unit tests using sentinel file addresses).
+    fn fake_queued(request: Request) -> QueuedRequest {
+        QueuedRequest { request }
+    }
+
+    fn push_elevator_read(lane: &mut Lane, req: Request) {
+        let mut batch = lane.unsubmitted.lock().unwrap();
+        batch.push(Command::Read(fake_queued(req), None));
+    }
+
+    fn push_elevator_status(lane: &mut Lane, array: Array, index: u32) {
+        add_ref_instance(array);
+        unsafe { &*array }.state.entries[index as usize].store(E_PENDING, Ordering::Release);
+        lane.unsubmitted
+            .lock()
+            .unwrap()
+            .push(Command::Status(Status {
+                array,
+                index,
+                submitted: Stamp::now(),
+            }));
+    }
+
+    /// Avoid dropping synthetic non-pointer `source` tags through `release`.
+    fn disarm_fake_queued(mut queued: QueuedRequest) {
+        queued.request.source = std::ptr::null();
+    }
+
+    fn disarm_fake_job(job: Job) {
+        disarm_fake_queued(job.request);
+    }
+
+    fn start_elevator_test(
+        lanes: &mut Lanes,
+        enable_hint: bool,
+        classify: impl Fn(&Request) -> ReadKind,
+    ) -> Option<Job> {
+        let job = lanes.start_elevator_with(false, false, enable_hint, classify)?;
+        lanes.busy_primaries += 1;
+        Some(job)
+    }
+
+    #[test]
+    fn elevator_opt_in_parsing_defaults_off_and_accepts_truthy_words() {
+        use std::ffi::OsStr;
+
+        if std::env::var_os("LARP_DSTORAGE_ELEVATOR").is_none() {
+            assert!(!elevator_on());
+        }
+        assert!(!parse_elevator(None));
+        for off in ["", "0", "off", "OFF", "false", "no", "unknown"] {
+            assert!(!parse_elevator(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "YES"] {
+            assert!(parse_elevator(Some(OsStr::new(on))), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn is_hdd_file_reflects_seek_flag_and_memory_source() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-ishdd-{}", std::process::id()));
+        std::fs::write(&path, b"0123456789abcdef").unwrap();
+
+        let hdd = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File::new_with_hdd(std::fs::File::open(&path).unwrap(), None, true),
+        );
+        let ssd = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File::new_with_hdd(std::fs::File::open(&path).unwrap(), None, false),
+        );
+
+        let hdd_req = elevator_req(hdd as usize, 0, 16, 1, 0);
+        let ssd_req = elevator_req(ssd as usize, 0, 16, 2, 0);
+        let mem_req = elevator_req(hdd as usize, 0, 16, 3, MEMORY_SOURCE);
+        let null_req = elevator_req(0, 0, 16, 4, 0);
+
+        assert!(is_hdd_file(&hdd_req));
+        assert!(!is_hdd_file(&ssd_req));
+        assert!(!is_hdd_file(&mem_req));
+        assert!(!is_hdd_file(&null_req));
+
+        release::<File>(hdd.cast());
+        release::<File>(ssd.cast());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn destinations_remove_at_preserves_in_flight_bounds_across_groups() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 128));
+        {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            for i in 0..80usize {
+                let req = Request {
+                    destination: (0x10_0000 + i * 0x1000) as *mut c_void,
+                    ..test_req(64, MEMORY_SOURCE)
+                };
+                lane.unsubmitted
+                    .lock()
+                    .unwrap()
+                    .push(Command::Read(QueuedRequest::new(req), None));
+            }
+        }
+        lanes.submit(1);
+        compare_destination_scans(&lanes);
+
+        // Remove elements from middle, last group, and first group out of order.
+        for idx in [50usize, 78, 32, 31, 0, 15] {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            lane.reads.remove(idx).unwrap();
+            lane.destinations.remove_at(idx);
+            compare_destination_scans(&lanes);
+        }
+        // Push more after removing from tail group and keep verifying.
+        {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            for i in 80..120usize {
+                let req = Request {
+                    destination: (0x10_0000 + i * 0x1000) as *mut c_void,
+                    ..test_req(64, MEMORY_SOURCE)
+                };
+                lane.unsubmitted
+                    .lock()
+                    .unwrap()
+                    .push(Command::Read(QueuedRequest::new(req), None));
+            }
+        }
+        lanes.submit(1);
+        compare_destination_scans(&lanes);
+    }
+
+    #[test]
+    fn elevator_ssd_fast_lane_jumps_ahead_of_hdd_misses_within_status_barrier() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 32));
+        let array = Instance::create(
+            Object::new("dstorage status array", &STATUS_VTABLE),
+            StatusArray {
+                entries: Box::new([AtomicI32::new(E_PENDING), AtomicI32::new(E_PENDING)]),
+            },
+        )
+        .cast();
+
+        // Batch 1 before status 0: [HDD@0 (tag 1), HDD@1000 (tag 2), FAST (tag 3)]
+        // Batch 2 after status 0: [FAST (tag 4)] -> MUST NOT jump across status 0!
+        {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            push_elevator_read(lane, elevator_req(0x100, 0, 4096, 1, 0));
+            push_elevator_read(lane, elevator_req(0x100, 1000, 4096, 2, 0));
+            push_elevator_read(lane, elevator_req(0x200, 0, 4096, 3, MEMORY_SOURCE));
+            push_elevator_status(lane, array, 0);
+            push_elevator_read(lane, elevator_req(0x200, 0, 4096, 4, MEMORY_SOURCE));
+            push_elevator_status(lane, array, 1);
+        }
+        lanes.submit(1);
+
+        let classify = |r: &Request| {
+            if r.options & MEMORY_SOURCE != 0 {
+                ReadKind::Fast
+            } else {
+                ReadKind::HddMiss
+            }
+        };
+
+        // Fast-lane tag 3 jumps ahead of HDD tags 1 and 2, but tag 4 stays behind status 0.
+        let j1 = start_elevator_test(&mut lanes, false, classify).unwrap();
+        assert_eq!(j1.request.tag, 3);
+        assert!(!j1.is_hdd_miss);
+        lanes.finish(&j1, Ok(()));
+        disarm_fake_job(j1);
+        assert_eq!(status_result(array, 0), E_PENDING);
+
+        // Next must be HDD tag 1 (NOT tag 4 across status barrier!).
+        let j2 = start_elevator_test(&mut lanes, false, classify).unwrap();
+        assert_eq!(j2.request.tag, 1);
+        assert!(j2.is_hdd_miss);
+        let j3 = start_elevator_test(&mut lanes, false, classify).unwrap();
+        assert_eq!(j3.request.tag, 2);
+        assert!(j3.is_hdd_miss);
+
+        // Complete j3 with failure and j2 with failure: status 0 must see j2's (earlier seq) error!
+        lanes.finish(&j3, Err(END_OF_FILE));
+        assert_eq!(status_result(array, 0), E_PENDING);
+        lanes.finish(&j2, Err(E_INVALIDARG));
+        assert_eq!(status_result(array, 0), E_INVALIDARG);
+        disarm_fake_job(j2);
+        disarm_fake_job(j3);
+
+        // Now batch 2's tag 4 runs and completes status 1 cleanly.
+        let j4 = start_elevator_test(&mut lanes, false, classify).unwrap();
+        assert_eq!(j4.request.tag, 4);
+        lanes.finish(&j4, Ok(()));
+        disarm_fake_job(j4);
+        assert_eq!(status_result(array, 1), S_OK);
+        release(array);
+    }
+
+    #[test]
+    fn elevator_cscan_orders_same_file_forward_wrap_next_file_and_avoids_busy_file() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 32));
+        lanes.last_hdd_file = 0x200;
+        lanes.last_hdd_offset = 5000;
+
+        {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            push_elevator_read(lane, elevator_req(0x100, 100, 1000, 10, 0));
+            push_elevator_read(lane, elevator_req(0x300, 400, 1000, 30, 0));
+            push_elevator_read(lane, elevator_req(0x300, 200, 1000, 31, 0));
+            push_elevator_read(lane, elevator_req(0x200, 1000, 1000, 20, 0));
+            push_elevator_read(lane, elevator_req(0x200, 9000, 1000, 22, 0));
+            push_elevator_read(lane, elevator_req(0x200, 6000, 1000, 21, 0));
+        }
+        lanes.submit(1);
+
+        let mut order = Vec::new();
+        while let Some(job) = start_elevator_test(&mut lanes, false, |_| ReadKind::HddMiss) {
+            order.push(job.request.tag);
+            lanes.finish(&job, Ok(()));
+            disarm_fake_job(job);
+        }
+        assert_eq!(order, vec![21, 22, 20, 31, 30, 10]);
+
+        // Verify preference for non-busy file when another HDD read is in flight on 0x200.
+        lanes.last_hdd_file = 0x200;
+        lanes.last_hdd_offset = 0;
+        {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            push_elevator_read(lane, elevator_req(0x200, 0, 1000, 1, 0));
+            push_elevator_read(lane, elevator_req(0x200, 2000, 1000, 2, 0));
+            push_elevator_read(lane, elevator_req(0x300, 0, 1000, 3, 0));
+        }
+        lanes.submit(1);
+
+        let j1 = start_elevator_test(&mut lanes, false, |_| ReadKind::HddMiss).unwrap();
+        assert_eq!(j1.request.tag, 1);
+        assert_eq!(lanes.hdd_files_in_flight.get(&0x200), Some(&1));
+
+        let j2 = start_elevator_test(&mut lanes, false, |_| ReadKind::HddMiss).unwrap();
+        assert_eq!(j2.request.tag, 3);
+        lanes.finish(&j1, Ok(()));
+        lanes.finish(&j2, Ok(()));
+        disarm_fake_job(j1);
+        disarm_fake_job(j2);
+        assert_eq!(lanes.hdd_in_flight, 0);
+        assert!(lanes.hdd_files_in_flight.is_empty());
+        // Disarm remaining queued synthetic request before drop.
+        for (_, r, ..) in lanes.lanes.get_mut(&1).unwrap().reads.drain(..) {
+            disarm_fake_queued(r);
+        }
+    }
+
+    #[test]
+    fn elevator_hdd_in_flight_cap_runs_cross_lane_fast_jobs_and_marks_starved() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.worker_count = 4; // max_hdd_in_flight = (4 - 1).clamp(1, 2) = 2
+        lanes.clock = [1_000_000, 1_000_000, 0, 1_000_000];
+        lanes.lanes.insert(1, Lane::new(1, 16)); // High priority (HDD misses)
+        lanes.lanes.insert(2, Lane::new(0, 16)); // Normal priority (SSD fast-lane)
+
+        {
+            let l1 = lanes.lanes.get_mut(&1).unwrap();
+            push_elevator_read(l1, elevator_req(0x100, 0, 4096, 1, 0));
+            push_elevator_read(l1, elevator_req(0x200, 0, 4096, 2, 0));
+            push_elevator_read(l1, elevator_req(0x300, 0, 4096, 3, 0));
+            let l2 = lanes.lanes.get_mut(&2).unwrap();
+            push_elevator_read(l2, elevator_req(0x400, 0, 4096, 99, MEMORY_SOURCE));
+        }
+        lanes.submit(1);
+        lanes.submit(2);
+
+        let classify = |r: &Request| {
+            if r.options & MEMORY_SOURCE != 0 {
+                ReadKind::Fast
+            } else {
+                ReadKind::HddMiss
+            }
+        };
+
+        let h1 = start_elevator_test(&mut lanes, false, classify).unwrap();
+        let h2 = start_elevator_test(&mut lanes, false, classify).unwrap();
+        assert_eq!(h1.lane, 1);
+        assert_eq!(h2.lane, 1);
+        assert_eq!(lanes.hdd_in_flight, 2);
+
+        let fast = start_elevator_test(&mut lanes, false, classify).unwrap();
+        assert_eq!(fast.lane, 2);
+        assert_eq!(fast.request.tag, 99);
+        assert!(!fast.is_hdd_miss);
+        assert_eq!(lanes.hdd_in_flight, 2);
+
+        assert!(start_elevator_test(&mut lanes, false, classify).is_none());
+        assert!(lanes.starved);
+
+        lanes.finish(&fast, Ok(()));
+        lanes.finish(&h1, Ok(()));
+        assert_eq!(lanes.hdd_in_flight, 1);
+        let h3 = start_elevator_test(&mut lanes, false, classify).unwrap();
+        assert_eq!(h3.lane, 1);
+        lanes.finish(&h2, Ok(()));
+        lanes.finish(&h3, Ok(()));
+        assert_eq!(lanes.hdd_in_flight, 0);
+        for job in [fast, h1, h2, h3] {
+            disarm_fake_job(job);
+        }
+    }
+
+    #[test]
+    fn elevator_anti_starvation_prioritizes_aged_head_unless_hdd_capped_with_fast_job() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.worker_count = 2; // max_hdd_in_flight = 1
+        lanes.lanes.insert(1, Lane::new(0, 16));
+
+        let old = Submission {
+            stamp: Stamp::now(),
+            at: Instant::now().checked_sub(Duration::from_millis(200)).unwrap(),
+        };
+        let fresh = Submission {
+            stamp: Stamp::now(),
+            at: Instant::now(),
+        };
+        {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            for (seq, req, sub) in [
+                (0, elevator_req(0x100, 999_000, 4096, 1, 0), old),
+                (1, elevator_req(0x100, 0, 4096, 2, MEMORY_SOURCE), fresh),
+                (2, elevator_req(0x100, 4096, 4096, 3, 0), fresh),
+            ] {
+                lane.destinations.push(req.address_destination());
+                lane.reads.push_back((seq, fake_queued(req), sub, None));
+            }
+        }
+
+        let classify = |r: &Request| {
+            if r.options & MEMORY_SOURCE != 0 {
+                ReadKind::Fast
+            } else {
+                ReadKind::HddMiss
+            }
+        };
+
+        // Case 1: HDD cap NOT reached (0/1) -> aged reads[0] (tag 1) runs ahead of fast-lane tag 2.
+        let j1 = start_elevator_test(&mut lanes, false, classify).unwrap();
+        assert_eq!(j1.request.tag, 1);
+        assert!(j1.is_hdd_miss);
+        lanes.finish(&j1, Ok(()));
+        disarm_fake_job(j1);
+
+        // Case 2: HDD cap IS reached (1/1) -> aged HDD head yields to ready fast-lane job.
+        {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            for (_, r, ..) in lane.reads.drain(..) {
+                disarm_fake_queued(r);
+            }
+            lane.destinations.clear();
+        }
+        lanes.hdd_in_flight = 1;
+        {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            for (seq, req, sub) in [
+                (10, elevator_req(0x100, 500_000, 4096, 10, 0), old),
+                (11, elevator_req(0x200, 0, 4096, 11, MEMORY_SOURCE), fresh),
+            ] {
+                lane.destinations.push(req.address_destination());
+                lane.reads.push_back((seq, fake_queued(req), sub, None));
+            }
+        }
+        let j_fast = start_elevator_test(&mut lanes, false, classify).unwrap();
+        assert_eq!(j_fast.request.tag, 11);
+        assert!(!j_fast.is_hdd_miss);
+        lanes.finish(&j_fast, Ok(()));
+        disarm_fake_job(j_fast);
+        lanes.hdd_in_flight = 0;
+
+        let j_aged = start_elevator_test(&mut lanes, false, classify).unwrap();
+        assert_eq!(j_aged.request.tag, 10);
+        lanes.finish(&j_aged, Ok(()));
+        disarm_fake_job(j_aged);
+    }
+
+    #[test]
+    fn elevator_batch_span_hint_coalesces_nearby_same_file_requests_up_to_1_mib() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 32));
+        let blk = HINT_BLOCK;
+
+        {
+            let lane = lanes.lanes.get_mut(&1).unwrap();
+            push_elevator_read(lane, elevator_req(0x100, 0, 4096, 1, 0));
+            push_elevator_read(lane, elevator_req(0x200, blk, 4096, 99, 0));
+            push_elevator_read(lane, elevator_req(0x100, 6 * blk, 8192, 3, 0));
+            push_elevator_read(lane, elevator_req(0x100, 3 * blk, 4096, 2, 0));
+            push_elevator_read(lane, elevator_req(0x100, 14 * blk, 4096, 4, 0));
+        }
+        lanes.submit(1);
+
+        let j1 = start_elevator_test(&mut lanes, true, |_| ReadKind::HddMiss).unwrap();
+        assert_eq!(j1.request.tag, 1);
+        assert_eq!(j1.hint_end_block, Some(6));
+        lanes.finish(&j1, Ok(()));
+        disarm_fake_job(j1);
+        for (_, r, ..) in lanes.lanes.get_mut(&1).unwrap().reads.drain(..) {
+            disarm_fake_queued(r);
+        }
+
+        // Verify 1 MiB (16-block) hard cap on span hint.
+        let chosen = elevator_req(0x100, 0, 4096, 1, 0);
+        let hint = compute_batch_hint_end_block(
+            &chosen,
+            [
+                (3 * blk, 4096),
+                (7 * blk, 4096),
+                (11 * blk, 4096),
+                (15 * blk, 128 << 10),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(hint, Some(15));
     }
 }

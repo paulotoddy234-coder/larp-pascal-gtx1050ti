@@ -35,6 +35,30 @@ const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
 
+/// Parses `LARP_OWNED_SLAB_SLACK_MB` (`0..=64` MiB). Unset or invalid keeps
+/// the default [`SLACK`] so behavior is unchanged without the flag.
+fn parse_slack_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb <= (SLACK >> 20))
+        .map_or(SLACK, |mb| mb << 20)
+}
+
+/// Active dead-slab slack limit in bytes ([`SLACK`] by default, or reduced via
+/// `LARP_OWNED_SLAB_SLACK_MB` on low-VRAM cards).
+fn slack_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let bytes = parse_slack_bytes(std::env::var("LARP_OWNED_SLAB_SLACK_MB").ok().as_deref());
+        if bytes != SLACK {
+            tracing::info!(
+                slack_mb = bytes >> 20,
+                "ownedslab: dead-slab slack set via LARP_OWNED_SLAB_SLACK_MB"
+            );
+        }
+        bytes
+    })
+}
+
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
 #[derive(Default)]
@@ -94,13 +118,19 @@ fn fit(next: u64, size: u64, capacity: u64) -> Option<(u64, u64)> {
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
-/// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64, capacity: u64) -> bool {
+/// `live` bytes of copies alive, `kept` bytes of heaps kept, and `slack`.
+fn may_grow_with(live: u64, kept: u64, size: u64, capacity: u64, slack: u64) -> bool {
     kept.saturating_add(capacity)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
-            .saturating_add(SLACK)
+            .saturating_add(slack)
+}
+
+/// Whether one more heap may be made for a copy of `size` bytes, with
+/// `live` bytes of copies alive and `kept` bytes of heaps kept.
+fn may_grow(live: u64, kept: u64, size: u64, capacity: u64) -> bool {
+    may_grow_with(live, kept, size, capacity, slack_bytes())
 }
 
 const CLASSES: usize = (LARGEST / ALIGN) as usize;
@@ -1346,5 +1376,20 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    #[test]
+    fn slack_mb_parser_keeps_default_and_bounds_growth() {
+        assert_eq!(parse_slack_bytes(None), SLACK);
+        assert_eq!(parse_slack_bytes(Some("")), SLACK);
+        assert_eq!(parse_slack_bytes(Some("bad")), SLACK);
+        assert_eq!(parse_slack_bytes(Some("65")), SLACK);
+        assert_eq!(parse_slack_bytes(Some("0")), 0);
+        assert_eq!(parse_slack_bytes(Some(" 16 ")), 16 << 20);
+        assert_eq!(parse_slack_bytes(Some("64")), SLACK);
+
+        assert!(may_grow_with(0, 0, ALIGN, HEAP, 16 << 20));
+        assert!(!may_grow_with(0, 16 << 20, ALIGN, HEAP, 16 << 20));
+        assert!(may_grow_with(0, 16 << 20, ALIGN, HEAP, SLACK));
     }
 }

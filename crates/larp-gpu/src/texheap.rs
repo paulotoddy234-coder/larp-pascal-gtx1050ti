@@ -138,14 +138,22 @@ unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
+fn block_override_from<'a>(primary: Option<&'a str>, alias: Option<&'a str>) -> Option<&'a str> {
+    primary
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| alias.filter(|s| !s.trim().is_empty()))
+}
+
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     if let Some(a) = ALLOCATOR.get() {
         return a.as_ref();
     }
     // Query budget before entering `OnceLock::get_or_init` to avoid any re-entrancy
     // through `cardmem::look() -> texheap::bytes()`.
-    let override_mb = std::env::var("LARP_TEX_BLOCK_MB").ok();
-    let block = select_block_size(override_mb.as_deref(), crate::cardmem::figures());
+    let primary = std::env::var("LARP_TEX_BLOCK_MB").ok();
+    let alias = std::env::var("LARP_TEXHEAP_BLOCK_MB").ok();
+    let override_mb = block_override_from(primary.as_deref(), alias.as_deref());
+    let block = select_block_size(override_mb, crate::cardmem::figures());
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -595,11 +603,19 @@ mod tests {
         let small = Some(crate::cardmem::Figures { budget: 5 << 30, used: 0, system: 16 << 30 });
         let roomy = Some(crate::cardmem::Figures { budget: 16 << 30, used: 0, system: 16 << 30 });
         assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);
+        assert_eq!(select_block_size(Some("16"), roomy), 16 << 20);
+        assert_eq!(select_block_size(Some("16"), small), 16 << 20);
         assert_eq!(select_block_size(Some("256"), small), 256 << 20);
         assert_eq!(select_block_size(Some("128"), None), BLOCK_STREAMING);
         assert_eq!(select_block_size(Some("auto"), None), BLOCK);
         assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
         assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
+
+        assert_eq!(block_override_from(Some("32"), Some("16")), Some("32"));
+        assert_eq!(block_override_from(Some("   "), Some("16")), Some("16"));
+        assert_eq!(block_override_from(None, Some("16")), Some("16"));
+        assert_eq!(block_override_from(None, Some("")), None);
+        assert_eq!(block_override_from(None, None), None);
     }
 }
 

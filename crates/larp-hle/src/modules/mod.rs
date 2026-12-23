@@ -40,7 +40,13 @@ pub mod xuser;
 use crate::HleModule;
 
 pub(crate) fn all() -> Vec<HleModule> {
-    vec![
+    all_with(xmem::report_title_memory())
+}
+
+/// The modules; the title's `VirtualFree` is hooked only when it is told its
+/// own memory (`title_memory`, `LARP_TITLE_MEMORY=title`).
+pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
+    let mut all = vec![
         kernel::module(),
         xgameruntime::module(),
         gameinput::module(),
@@ -58,5 +64,9 @@ pub(crate) fn all() -> Vec<HleModule> {
         waits::module(),
         xmem::module(),
         xsystem::module(),
-    ]
+    ];
+    if title_memory {
+        all.push(xmem::release_module());
+    }
+    all
 }

@@ -61,6 +61,31 @@ const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
+/// Minimum decoded-result writer queue selectable via `LARP_DSTORAGE_QUEUE_MB`.
+const QUEUE_MIN_MB: u64 = 4;
+
+/// Parses `LARP_DSTORAGE_QUEUE_MB` (`4..=256` MiB). Unset or invalid keeps
+/// [`QUEUE_BYTES`] so default behavior is unchanged; smaller values bound RAM
+/// bursts while DirectStorage writes decoded results to the disk cache.
+fn parse_queue_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| (QUEUE_MIN_MB..=(QUEUE_BYTES >> 20)).contains(&mb))
+        .map_or(QUEUE_BYTES, |mb| mb << 20)
+}
+
+fn queue_bytes() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let bytes = parse_queue_bytes(std::env::var("LARP_DSTORAGE_QUEUE_MB").ok().as_deref());
+        if bytes != QUEUE_BYTES {
+            tracing::info!(
+                queue_mb = bytes >> 20,
+                "dstorage store: writer queue cap set via LARP_DSTORAGE_QUEUE_MB"
+            );
+        }
+        bytes
+    })
+}
 const ZLIB_STORE_MIN_BYTES: u32 = 16 * 1024;
 const DEFAULT_CAP_GB: u64 = 256;
 const DEFAULT_ZLIB_CAP_MB: u64 = 8192;
@@ -770,6 +795,16 @@ impl FileId {
             time: meta.last_write_time(),
         })
     }
+
+    /// What the read cache ([`super::readcache`]) knows the file by: its
+    /// path, size and time folded into one word, and its size.
+    pub(crate) fn read_cache_key(&self) -> (u64, u64) {
+        let mut h = self.path_hash;
+        for w in [self.size, self.time] {
+            h = (h ^ w).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
+        }
+        (h, self.size)
+    }
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -857,6 +892,39 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
         key: Key::of(file, request),
         file,
     })
+}
+
+fn is_cached_in(store: &Store, request: &Request, file: Option<&FileId>) -> bool {
+    if request.options & MEMORY_SOURCE != 0 {
+        return false;
+    }
+    let bcpack = request.options & BCPACK != 0;
+    let plain_zlib = !bcpack
+        && request.options & ZLIB != 0
+        && request.destination_size >= ZLIB_STORE_MIN_BYTES
+        && store_zlib_enabled();
+    if !bcpack && !plain_zlib {
+        return false;
+    }
+    let Some(file) = file else {
+        return false;
+    };
+    let key = Key::of(file, request);
+    store.lookup(&key).is_some()
+}
+
+/// Fast non-I/O check: whether the decoded-result store is ready and holds
+/// `request` in its in-memory index. Safe to call while holding the scheduler
+/// lock (`store.index` shards never lock the scheduler) and does not mutate
+/// store diagnostics counters.
+pub(crate) fn is_cached(request: &Request, file: Option<&FileId>) -> bool {
+    let Some(store) = current_store() else {
+        return false;
+    };
+    if store.state.load(Acquire) != READY {
+        return false;
+    }
+    is_cached_in(store, request, file)
 }
 
 /// Per-thread reader handle for cache hits.
@@ -947,8 +1015,9 @@ impl Store {
             return None;
         }
         // A rejected reservation must never consume another producer's room.
+        let limit = queue_bytes();
         let reserved = self.pending.fetch_update(Relaxed, Relaxed, |used| {
-            used.checked_add(n).filter(|&total| total <= QUEUE_BYTES)
+            used.checked_add(n).filter(|&total| total <= limit)
         });
         if reserved.is_err() {
             self.dropped.fetch_add(1, Relaxed);
@@ -2113,6 +2182,83 @@ mod tests {
             let got = w.get_from(&reloaded).expect("entry present");
             assert_eq!(got.bytes(), vec![(idx & 0xff) as u8; 64].as_slice());
         }
+    }
+
+    #[test]
+    fn read_cache_key_matches_exact_fold_formula() {
+        let file = fake_file(r"X:\Game\Data\Textures.RPF");
+        let same = fake_file(r"x:\game\data\textures.rpf");
+        assert_eq!(file.read_cache_key(), same.read_cache_key());
+
+        let mut expected = fnv(b"x:\\game\\data\\textures.rpf");
+        for w in [file.size, file.time] {
+            expected = (expected ^ w).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
+        }
+        assert_eq!(file.read_cache_key(), (expected, file.size));
+    }
+
+    #[test]
+    fn queue_mb_parser_keeps_default_when_unset_or_out_of_range() {
+        assert_eq!(parse_queue_bytes(None), QUEUE_BYTES);
+        assert_eq!(parse_queue_bytes(Some("")), QUEUE_BYTES);
+        assert_eq!(parse_queue_bytes(Some("0")), QUEUE_BYTES);
+        assert_eq!(parse_queue_bytes(Some("3")), QUEUE_BYTES);
+        assert_eq!(parse_queue_bytes(Some("257")), QUEUE_BYTES);
+        assert_eq!(parse_queue_bytes(Some("bad")), QUEUE_BYTES);
+        assert_eq!(parse_queue_bytes(Some("4")), 4 << 20);
+        assert_eq!(parse_queue_bytes(Some(" 32 ")), 32 << 20);
+        assert_eq!(parse_queue_bytes(Some("256")), QUEUE_BYTES);
+    }
+
+    #[test]
+    fn is_cached_in_checks_bcpack_and_large_plain_zlib_without_mutating_counters() {
+        let dir = TempDir::new("is-cached");
+        let store = Store::new(&dir.0, 16 << 20);
+        let mut files = load(&store, &dir.0).unwrap();
+        let file = fake_file("assets.rpf");
+
+        let bc_req = fake_request(0x100, 4096);
+        let zlib_req = Request {
+            options: ZLIB,
+            ..fake_request(0x200, ZLIB_STORE_MIN_BYTES)
+        };
+        let small_zlib = Request {
+            options: ZLIB,
+            ..fake_request(0x300, ZLIB_STORE_MIN_BYTES - 1)
+        };
+        let mem_bc = Request {
+            options: BCPACK | MEMORY_SOURCE,
+            ..bc_req
+        };
+
+        let mut write_buf = Vec::new();
+        let bc_entry = make_entry(&file, 0x100, &vec![1; 4096]);
+        let zlib_entry = zlib_entry(&file, 0x200, &vec![2; ZLIB_STORE_MIN_BYTES as usize]);
+        append_entry(&store, &mut files, &bc_entry, &mut write_buf).unwrap();
+        append_entry(&store, &mut files, &zlib_entry, &mut write_buf).unwrap();
+
+        let counters = || {
+            (
+                HITS.load(Relaxed),
+                MISSES.load(Relaxed),
+                MEMORY.load(Relaxed),
+                UNREADY.load(Relaxed),
+                UNKNOWN_FILE.load(Relaxed),
+            )
+        };
+        let before = counters();
+
+        assert!(is_cached_in(&store, &bc_req, Some(&file)));
+        assert!(!is_cached_in(&store, &bc_req, None));
+        assert!(!is_cached_in(&store, &mem_bc, Some(&file)));
+        assert!(!is_cached_in(&store, &small_zlib, Some(&file)));
+        assert_eq!(
+            is_cached_in(&store, &zlib_req, Some(&file)),
+            store_zlib_enabled()
+        );
+        assert!(!is_cached_in(&store, &fake_request(0x999, 4096), Some(&file)));
+
+        assert_eq!(counters(), before);
     }
 
 }
