@@ -391,9 +391,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SNAPSHOT_POOL_MB",
     "LARP_PIECES_UPLOAD_MB",
     // Opt-in Pascal / 4 GB / 8 GB runtime knobs (mesh arena count/size,
-    // draw-time shadow-mesh skipping, lazy XMem physical commit).
+    // draw-time shadow-mesh skipping, deferred PS UAV stores in mesh batches,
+    // card-side mirrored shadow buffer cap, lazy XMem physical commit).
     "LARP_MESH_ARENAS",
     "LARP_MESH_ARENA_MB",
+    "LARP_MESH_EMU_DEFER_PS_STORES",
+    "LARP_SHADOW_CARD_MAX_MB",
     "LARP_SKIP_SHADOW_MESH",
     "LARP_XMEM_LAZY_PHYSICAL",
 ];

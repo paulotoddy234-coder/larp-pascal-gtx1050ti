@@ -918,12 +918,57 @@ pub(crate) fn promoted_slots(
     Some(slots)
 }
 
+fn is_system_root_uav(slot: u8) -> bool {
+    slot == larp_shader::emit::SLOT_FAULTS
+        || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+        || crate::rt::is_positions_slot(slot)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mesh_stage_batch_safe(
+    is_pixel: bool,
+    defer_ps_stores: bool,
+    stores: bool,
+    stores_images: bool,
+    has_root_uavs: bool,
+    has_system_root_uavs: bool,
+    plan_memory: bool,
+    plan_structures: bool,
+    heap_structures: bool,
+    walks_listed: bool,
+) -> bool {
+    let allow_ps_stores = is_pixel && defer_ps_stores;
+    let uav_ok = if allow_ps_stores {
+        !has_system_root_uavs
+    } else {
+        !stores && !stores_images && !has_root_uavs
+    };
+    uav_ok && !plan_memory && !plan_structures && !heap_structures && !walks_listed
+}
+
 impl Stage {
     fn mesh_batch_safe(&self) -> bool {
+        self.mesh_batch_safe_with(false)
+    }
+
+    fn mesh_gfx_batch_safe(&self, defer_ps_stores: bool) -> bool {
+        self.mesh_batch_safe_with(defer_ps_stores)
+    }
+
+    fn mesh_batch_safe_with(&self, defer_ps_stores: bool) -> bool {
         let t = self.translated();
-        !t.stores && !t.stores_images && self.root_uavs.is_empty()
-            && !self.plan.memory && !self.plan.structures
-            && !self.heap_structures && !self.walks_listed
+        mesh_stage_batch_safe(
+            self.shader.stage == "pixel",
+            defer_ps_stores,
+            t.stores,
+            t.stores_images,
+            !self.root_uavs.is_empty(),
+            self.root_uavs.iter().any(|&(slot, _)| is_system_root_uav(slot)),
+            self.plan.memory,
+            self.plan.structures,
+            self.heap_structures,
+            self.walks_listed,
+        )
     }
 
     pub(crate) fn promoted_slots(&self) -> Option<&[u8]> {
@@ -992,6 +1037,7 @@ pub(crate) struct EmulatedMeshPipeline {
     pub(crate) emu_id: u32,
     pub(crate) pruned_outputs: bool,
     pub(crate) batch_safe: bool,
+    pub(crate) fast_direct_safe: bool,
     pub(crate) fast_indirect_safe: bool,
     pub(crate) info: larp_shader::emit::MeshEmu,
     pub(crate) cs_pso: ID3D12PipelineState,
@@ -1317,9 +1363,7 @@ fn mesh_stage_root(
         for &slot in slots {
             let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
             let tabled = if uav {
-                !(slot == larp_shader::emit::SLOT_FAULTS
-                    || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
-                    || crate::rt::is_positions_slot(slot))
+                !is_system_root_uav(slot)
             } else {
                 kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
             };
@@ -2253,8 +2297,12 @@ impl HostPipeline {
                     used: std::sync::atomic::AtomicBool::new(false),
                 })
             })();
-            let batch_safe = cs_stage.mesh_batch_safe() && gfx_bound.iter().all(Stage::mesh_batch_safe);
-            let fast_indirect_safe = batch_safe && fast.as_ref().is_some_and(|f| f.gfx_stages.iter().all(Stage::mesh_batch_safe));
+            let strict_batch_safe = cs_stage.mesh_batch_safe() && gfx_bound.iter().all(Stage::mesh_batch_safe);
+            let batch_safe = cs_stage.mesh_batch_safe()
+                && gfx_bound.iter().all(|s| s.mesh_gfx_batch_safe(crate::mesh_emu::defer_ps_stores_enabled()));
+            let fast_direct_safe = strict_batch_safe;
+            let fast_indirect_safe = strict_batch_safe
+                && fast.as_ref().is_some_and(|f| f.gfx_stages.iter().all(Stage::mesh_batch_safe));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -2279,6 +2327,7 @@ impl HostPipeline {
                     emu_id: crate::mesh_emu::alloc_emu_id(),
                     pruned_outputs,
                     batch_safe,
+                    fast_direct_safe,
                     fast_indirect_safe,
                     info: emu_meta,
                     cs_pso,
@@ -4426,5 +4475,53 @@ mod tests {
             vis: D3D12_SHADER_VISIBILITY_ALL.0,
         };
         assert_ne!(k1, k14);
+    }
+
+    #[test]
+    fn mesh_stage_batch_safe_respects_defer_ps_stores_and_strict_exclusions() {
+        // Pure read-only stage is safe regardless of stage kind or flag.
+        for is_pixel in [false, true] {
+            for defer in [false, true] {
+                assert!(mesh_stage_batch_safe(
+                    is_pixel, defer, false, false, false, false, false, false, false, false
+                ));
+            }
+        }
+        // With defer OFF, any store/image store/root UAV disqualifies even pixel stages.
+        assert!(!mesh_stage_batch_safe(true, false, true, false, false, false, false, false, false, false));
+        assert!(!mesh_stage_batch_safe(true, false, false, true, false, false, false, false, false, false));
+        assert!(!mesh_stage_batch_safe(true, false, false, false, true, false, false, false, false, false));
+
+        // With defer ON, pixel stages with stores, image stores, and title root UAVs are allowed.
+        assert!(mesh_stage_batch_safe(true, true, true, false, false, false, false, false, false, false));
+        assert!(mesh_stage_batch_safe(true, true, false, true, false, false, false, false, false, false));
+        assert!(mesh_stage_batch_safe(true, true, false, false, true, false, false, false, false, false));
+        assert!(mesh_stage_batch_safe(true, true, true, true, true, false, false, false, false, false));
+
+        // Non-pixel (mesh/CS) stages remain strictly read-only even when defer is ON.
+        assert!(!mesh_stage_batch_safe(false, true, true, false, false, false, false, false, false, false));
+        assert!(!mesh_stage_batch_safe(false, true, false, true, false, false, false, false, false, false));
+        assert!(!mesh_stage_batch_safe(false, true, false, false, true, false, false, false, false, false));
+
+        // System root UAVs and memory/RT walkers remain strictly excluded even for pixel + defer ON.
+        assert!(!mesh_stage_batch_safe(true, true, true, false, true, true, false, false, false, false));
+        assert!(!mesh_stage_batch_safe(true, true, false, false, false, false, true, false, false, false));
+        assert!(!mesh_stage_batch_safe(true, true, false, false, false, false, false, true, false, false));
+        assert!(!mesh_stage_batch_safe(true, true, false, false, false, false, false, false, true, false));
+        assert!(!mesh_stage_batch_safe(true, true, false, false, false, false, false, false, false, true));
+
+        // Verify system vs title root UAV classification.
+        assert!(!is_system_root_uav(0));
+        assert!(!is_system_root_uav(15));
+        assert!(is_system_root_uav(larp_shader::emit::SLOT_FAULTS));
+        assert!(is_system_root_uav(larp_shader::emit::sites::SLOT_RT_COUNTS));
+        let mut saw_positions = false;
+        for slot in 0..=u8::MAX {
+            if crate::rt::is_positions_slot(slot) {
+                saw_positions = true;
+                assert!(is_system_root_uav(slot));
+            }
+        }
+        assert!(saw_positions);
     }
 }

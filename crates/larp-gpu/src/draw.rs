@@ -8397,7 +8397,12 @@ impl State {
     /// must be dropped.
     /// shortcut: a root view has no size: the view, the refresh and the
     /// copy back cover all that is left of the title's buffer.
-    fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
+    fn resolve_root_uav(
+        &mut self,
+        list: &HostList,
+        address: Option<u64>,
+        writes: bool,
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a);
             #[cfg(feature = "diagnostics")]
@@ -8413,10 +8418,10 @@ impl State {
         };
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
             once!("draw: dropped, a root UAV without a bound view heap");
-            return false;
+            return None;
         };
         let heap_key = std::ptr::from_ref(heap) as usize;
-        let Some((index, shadow)) = root_uav_slot(
+        let (index, shadow) = root_uav_slot(
             &mut self.root_uav_slots,
             heap_key,
             address,
@@ -8439,13 +8444,17 @@ impl State {
                 }
                 Some(index)
             },
-        ) else {
-            return false;
-        };
+        )?;
         if let Some((a, s)) = address.zip(shadow.as_ref()) {
             ready(a, s);
         }
-        let handle = host.gpu_handle(*index);
+        Some(host.gpu_handle(*index))
+    }
+
+    fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
+        let Some(handle) = self.resolve_root_uav(list, address, writes) else {
+            return false;
+        };
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
         true
@@ -10377,7 +10386,7 @@ impl State {
         if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
             return None;
         }
-        STORES.set(false);
+        STORES.set(t.stores);
         let mut made = std::mem::take(&mut self.scratch.made);
         made.clear();
         let list_view = if plan.lists {
@@ -10495,6 +10504,17 @@ impl State {
                 views.push((param, 0, gpu));
             }
         }
+        for &(slot, param) in &stage.root_uavs {
+            let address = match self.roots_ref(false).get(usize::from(slot)) {
+                Some(&Root::View(address, _)) => Some(address),
+                _ => {
+                    once!(slot, "root view: a shader writes through one the title did not set");
+                    None
+                }
+            };
+            let handle = self.resolve_root_uav(list, address, t.stores)?;
+            views.push((param, 2, handle.ptr));
+        }
         Some(crate::mesh_emu::ResolvedStage { user_data, views })
     }
 
@@ -10541,7 +10561,7 @@ impl State {
             return false;
         }
         if let Some(fast) = emu.fast.as_ref()
-            && emu.batch_safe
+            && emu.fast_direct_safe
         {
             let fast_cap = bufs.fast_group_cap(&emu.info);
             if fast_cap != 0 {
@@ -10554,6 +10574,10 @@ impl State {
 
         if can_batch {
             self.ensure_mesh_emu_heaps(list);
+            if CAST_USE_DIRTY.get() {
+                CAST_USE.with_borrow_mut(CastUse::clear);
+                CAST_USE_DIRTY.set(false);
+            }
             let needs_lists = emu.cs_stage.plan.lists || p.stages.iter().any(|s| s.plan.lists);
             let list_ctx = self.list_context(list, needs_lists);
             let Some(cs_binding) = self.resolve_stage_for_batch(list, &emu.cs_stage, list_ctx) else {
@@ -10565,6 +10589,12 @@ impl State {
                     return false;
                 };
                 gfx_bindings.push(resolved);
+            }
+            if p.stages.iter().any(|s| {
+                let t = s.translated();
+                t.stores || t.replaced
+            }) {
+                list.bump_indirect_epoch();
             }
             self.targets_used(list, p);
             let kept_key = (list.id(), self.pipeline);
@@ -11096,6 +11126,10 @@ impl State {
                 (c, limit, bytes)
             };
             self.ensure_mesh_emu_heaps(list);
+            if CAST_USE_DIRTY.get() {
+                CAST_USE.with_borrow_mut(CastUse::clear);
+                CAST_USE_DIRTY.set(false);
+            }
             let needs_lists = emu.cs_stage.plan.lists || p.stages.iter().any(|s| s.plan.lists);
             let list_ctx = self.list_context(list, needs_lists);
             let Some(cs_binding) = self.resolve_stage_for_batch(list, &emu.cs_stage, list_ctx) else {
@@ -11107,6 +11141,12 @@ impl State {
                     return false;
                 };
                 gfx_bindings.push(resolved);
+            }
+            if p.stages.iter().any(|s| {
+                let t = s.translated();
+                t.stores || t.replaced
+            }) {
+                list.bump_indirect_epoch();
             }
             self.targets_used(list, p);
             let kept_key = (list.id(), self.pipeline);

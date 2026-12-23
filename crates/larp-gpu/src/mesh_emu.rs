@@ -653,6 +653,32 @@ fn indirect_chunks_preserve_group_ids() {
     }
 }
 
+/// Parses `LARP_MESH_EMU_DEFER_PS_STORES`: enabled only for `"1"`, `"true"`,
+/// or `"on"` (case-insensitive, trimmed); off when unset or anything else.
+pub(crate) fn parse_defer_ps_stores(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+    })
+}
+
+/// Returns whether emulated mesh draws with pixel-shader UAV stores may still
+/// enter the 3-phase batched flush (`LARP_MESH_EMU_DEFER_PS_STORES=1`, default off).
+pub(crate) fn defer_ps_stores_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_defer_ps_stores(
+            std::env::var("LARP_MESH_EMU_DEFER_PS_STORES").ok().as_deref(),
+        );
+        if on {
+            tracing::info!(
+                "mesh_emu: deferring PS UAV stores into batched flush (LARP_MESH_EMU_DEFER_PS_STORES=1)"
+            );
+        }
+        on
+    })
+}
+
 /// Returns whether 3-phase emulated mesh batching is enabled (default: on).
 pub(crate) fn batch_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -961,6 +987,7 @@ pub(crate) fn flush_batch(
     let Some(bufs) = buffers() else {
         return;
     };
+    list.flush_pending_barriers();
     let l = &list.list;
     let delta = root_delta_enabled();
     let mut prep_root_elided = 0u64;
@@ -3082,6 +3109,22 @@ mod tests {
         assert_eq!(indirect_fast_cap(128, 512), Some(512));
         assert_eq!(indirect_fast_cap(0, 512), None);
         assert_eq!(indirect_fast_cap(128, 0), None);
+    }
+
+    #[test]
+    fn defer_ps_stores_flag_defaults_off_and_parses_truthy_values() {
+        assert!(!parse_defer_ps_stores(None));
+        assert!(!parse_defer_ps_stores(Some("")));
+        assert!(!parse_defer_ps_stores(Some("0")));
+        assert!(!parse_defer_ps_stores(Some("false")));
+        assert!(!parse_defer_ps_stores(Some("off")));
+        assert!(!parse_defer_ps_stores(Some("yes")));
+        assert!(parse_defer_ps_stores(Some("1")));
+        assert!(parse_defer_ps_stores(Some(" 1 ")));
+        assert!(parse_defer_ps_stores(Some("true")));
+        assert!(parse_defer_ps_stores(Some(" True ")));
+        assert!(parse_defer_ps_stores(Some("on")));
+        assert!(parse_defer_ps_stores(Some(" ON ")));
     }
 
     #[test]
