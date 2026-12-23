@@ -1336,22 +1336,27 @@ pub fn build_launch_env(
         shader_replace_dir.to_string_lossy().into_owned(),
     );
 
-    // Keep DirectStorage texture cache capped to 8 GB on the SSD.
+    // Keep DirectStorage texture cache capped to 8 GB on the SSD and disable zlib disk store on low-RAM PCs.
     env.insert("LARP_DSTORAGE_CACHE_GB".to_string(), "8".to_string());
+    env.insert("LARP_DSTORAGE_STORE_ZLIB".to_string(), "0".to_string());
+    env.insert("LARP_DSTORAGE_ELEVATOR".to_string(), "1".to_string());
 
-    // Ambient lighting without RT: either cheap sky-light estimate or constant floor.
+    // Vodka Legacy v0.8.11 + v0.9.0 runtime defaults for fast boot and no-RT GPUs.
+    env.insert("LARP_ALLOW_NO_RT".to_string(), "1".to_string());
+    env.insert("LARP_LAZY_PIPELINES".to_string(), "1".to_string());
+    env.insert("LARP_NO_HOLD".to_string(), "1".to_string());
+    env.insert("LARP_IN_WORLD_PIPELINE_WORKERS".to_string(), "2".to_string());
+
+    // Ambient lighting without RT: fast 6-tap diffuse resolve or constant floor.
     if options.sky_light {
-        env.insert("LARP_AMBIENT_SKY".to_string(), "1.0".to_string());
-        env.insert("LARP_AMBIENT_SCALE".to_string(), "2".to_string());
-        env.insert("LARP_AMBIENT_AO_SAMPLES".to_string(), "4".to_string());
-        env.insert("LARP_AMBIENT_EVERY".to_string(), "4".to_string());
-        // The specular stand-in left white dots on skin and cloth at Ultra Performance (pont1, 2026-12-10).
+        env.insert("LARP_AMBIENT_AO_TAPS".to_string(), "6".to_string());
+        env.insert("LARP_AMBIENT_FAST_RESOLVE".to_string(), "1".to_string());
         env.insert("LARP_AMBIENT_SPECULAR".to_string(), "0".to_string());
     } else {
         env.insert("LARP_AMBIENT".to_string(), "constant:0.6".to_string());
     }
 
-    // Skip far shadow cascades on GPUs without mesh shaders (+~20% real fps).
+    // Skip far shadow cascades on GPUs without mesh shaders.
     let skip_far = options
         .skip_far_shadows
         .unwrap_or(!matches!(profile, ProfileId::RtxOrRx6000));
@@ -1359,56 +1364,46 @@ pub fn build_launch_env(
         env.insert("LARP_SKIP_SHADOW_MESH".to_string(), "far".to_string());
     }
 
-    // No-mesh GPU optimizations: mesh-as-VS + deferred PS-store batching.
+    // No-mesh GPU optimizations: scoped barriers, root delta elision, and deferred PS-store batching.
     if !matches!(profile, ProfileId::RtxOrRx6000) {
-        env.insert("LARP_MESH_VS".to_string(), "1".to_string());
         env.insert("LARP_MESH_EMU_DEFER_PS_STORES".to_string(), "1".to_string());
+        env.insert("LARP_MESH_ROOT_DELTA".to_string(), "1".to_string());
+        env.insert("LARP_MESH_SCOPED_BARRIERS".to_string(), "1".to_string());
     }
 
-    // Opt-in CPU & zero-hitch stability pack (tested safe across CPU/GPU setups).
-    env.insert("LARP_CLZERO_PATCH".to_string(), "1".to_string());
-    env.insert("LARP_PAGER_BACKOFF".to_string(), "1".to_string());
-    env.insert("LARP_MT_DETILE".to_string(), "1".to_string());
-    env.insert("LARP_HEAPFEED_SHARDS".to_string(), "1".to_string());
-    env.insert("LARP_TEX_ARENA_SERIAL".to_string(), "1".to_string());
-    env.insert("LARP_RESIDENCY_PRIORITY".to_string(), "0".to_string());
-    env.insert("LARP_TEXTURE_AT_CACHE".to_string(), "1".to_string());
-    env.insert("LARP_COPY_MEMO".to_string(), "1".to_string());
-    env.insert("LARP_QUERY_POOL".to_string(), "1".to_string());
-    env.insert("LARP_ASYNC_LOG".to_string(), "1".to_string());
-    env.insert("LARP_DSTORAGE_URGENT".to_string(), "1".to_string());
-    // Vodka v0.7.7 lean VRAM & CPU pack (auto-v16-vodka077-lean winner: -35% GPU wait, -65% pager hitches, -0.7 GB Commit).
-    env.insert("LARP_GEOMETRY_TILE_HEAPS".to_string(), "1".to_string());
-    env.insert("LARP_SPARSE_PRESSURE_UNMAP".to_string(), "1".to_string());
-    env.insert("LARP_BIND_SPARE_TRIM".to_string(), "1".to_string());
-    env.insert("LARP_PAGER_YIELD_TIER".to_string(), "1".to_string());
-    env.insert("LARP_LAZY_SPARE_LIST".to_string(), "1".to_string());
-    // v0.2.3 zero-preload CPU/GPU/Audio pack (auto-v18-v023-pack winner: +8.8% med / +12.5% p25 in 3500-5500 draws, -23% prep, -50% >=1s hitches).
-    env.insert("LARP_SCOPED_CARD_BARRIERS".to_string(), "1".to_string());
-    env.insert("LARP_DISABLE_ECOQOS".to_string(), "1".to_string());
-    env.insert("LARP_MIPS_DEFER_SENT".to_string(), "1".to_string());
-    env.insert("LARP_XMA_SIMD".to_string(), "1".to_string());
-    env.insert("LARP_DSP_SIMD".to_string(), "1".to_string());
-    env.insert("LARP_FSR_NATIVE_FULL".to_string(), "1".to_string());
+    // On <=4-thread CPUs, direct list recording avoids thin-list worker wait stalls.
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() <= 4) {
+        env.insert("LARP_DEFER_LISTS".to_string(), "0".to_string());
+    }
 
-    // Read cache v2 on SSD for games stored on slow mechanical HDDs.
+    // WDDM residency hygiene (disable tiered residency priority, lower priority on idle read-only textures).
+    env.insert("LARP_RESIDENCY_PRIORITY".to_string(), "0".to_string());
+    env.insert("LARP_RESIDENCY_IDLE_LOW".to_string(), "1".to_string());
+
+    // Single-file SSD pack read cache (pack.bin + index.bin + 256 MB Clock-LRU in RAM) for HDD installs.
     if options.ssd_read_cache {
         let gb = options.ssd_read_cache_gb.clamp(
             preset_rules::CACHE_READ_MIN_GB,
             preset_rules::CACHE_READ_MAX_GB,
         );
         env.insert("LARP_READ_CACHE_GB".to_string(), gb.to_string());
-        env.insert("LARP_READ_CACHE_V2".to_string(), "1".to_string());
+        env.insert("LARP_READ_CACHE_PACK".to_string(), "1".to_string());
+        env.insert("LARP_READ_CACHE_RAM_MB".to_string(), "256".to_string());
     }
 
-    // Low-VRAM knobs (~600 MB VRAM savings on <= 6 GB cards) + 936p (no FSR4 crash) on 4 GB cards.
+    // Low-VRAM knobs for <=6 GB cards (2x64 MiB mesh arenas, 1 MiB geometry chunks, total stream cap, 936p on 4 GB).
     if options.vram_economy {
-        env.insert("LARP_MESH_EMU_COMPACT".to_string(), "0".to_string());
-        env.insert("LARP_MESH_EMU_SLOTS".to_string(), "32".to_string());
+        env.insert("LARP_ALIAS_OVERLAP_LIMIT".to_string(), "0".to_string());
+        env.insert("LARP_POOL_PACK".to_string(), "1".to_string());
+        env.insert("LARP_STREAM_TOTAL_CAP".to_string(), "1".to_string());
+        env.insert("LARP_GEOMETRY_CHUNK_MB".to_string(), "1".to_string());
+        env.insert("LARP_MESH_ARENAS".to_string(), "2".to_string());
+        env.insert("LARP_MESH_ARENA_MB".to_string(), "64".to_string());
         env.insert("LARP_MESH_EMU_MB".to_string(), "4".to_string());
         env.insert("LARP_CARD_HEAP_MB".to_string(), "16".to_string());
-        env.insert("LARP_TEXHEAP_BLOCK_MB".to_string(), "16".to_string());
-        env.insert("LARP_OWNED_SLAB_SLACK_MB".to_string(), "16".to_string());
+        env.insert("LARP_TEX_BLOCK_MB".to_string(), "16".to_string());
+        env.insert("LARP_COPY_SLAB_BUDGET".to_string(), "1".to_string());
+        env.insert("LARP_OWNED_SLAB_SLACK_MB".to_string(), "8".to_string());
         env.insert("LARP_SHADOW_CARD_MAX_MB".to_string(), "128".to_string());
         env.insert("LARP_KEPT_MIPS_MB".to_string(), "0".to_string());
         if matches!(profile, ProfileId::Pascal4Gb) {
@@ -1416,8 +1411,7 @@ pub fn build_launch_env(
         }
     }
 
-    // Low-RAM knobs (for <= 12 GB PCs), including `LARP_TITLE_MEMORY=title`
-    // (note: limits reported title memory on low-RAM PCs, does not fix game autosave failures).
+    // Low-RAM knobs (for <= 12 GB PCs).
     if options.low_ram_mode {
         env.insert("LARP_TITLE_MEMORY".to_string(), "title".to_string());
         env.insert("LARP_XMEM_LAZY_PHYSICAL".to_string(), "1".to_string());
@@ -1430,12 +1424,8 @@ pub fn build_launch_env(
 
     env.insert("LARP_LOG".to_string(), "info".to_string());
 
-    if options.perf_overlay {
+    if options.perf_overlay && !preload {
         env.insert("LARP_PERF_OVERLAY".to_string(), "1".to_string());
-    }
-
-    if preload {
-        env.insert("LARP_PRELOAD".to_string(), "1".to_string());
     }
 
     env
@@ -1573,69 +1563,59 @@ mod tests {
         let env = build_launch_env(ProfileId::Pascal4Gb, &opts, &game, &install, false);
         assert_eq!(env.get("LARP_GAME_DIR").map(String::as_str), Some(r"D:\GTA6\GTA6"));
         assert_eq!(env.get("LARP_AMBIENT").map(String::as_str), Some("constant:0.6"));
-        assert!(!env.contains_key("LARP_AMBIENT_SKY"));
+        assert!(!env.contains_key("LARP_AMBIENT_FAST_RESOLVE"));
         assert_eq!(env.get("LARP_SKIP_SHADOW_MESH").map(String::as_str), Some("far"));
         assert_eq!(env.get("LARP_TITLE_MEMORY").map(String::as_str), Some("title"));
         assert_eq!(env.get("LARP_READ_CACHE_GB").map(String::as_str), Some("3"));
-        assert_eq!(env.get("LARP_READ_CACHE_V2").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_MESH_VS").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_READ_CACHE_PACK").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_READ_CACHE_RAM_MB").map(String::as_str), Some("256"));
+        assert_eq!(env.get("LARP_DSTORAGE_ELEVATOR").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_DSTORAGE_STORE_ZLIB").map(String::as_str), Some("0"));
         assert_eq!(env.get("LARP_MESH_EMU_DEFER_PS_STORES").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_MESH_ROOT_DELTA").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_MESH_SCOPED_BARRIERS").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_MESH_ARENAS").map(String::as_str), Some("2"));
+        assert_eq!(env.get("LARP_MESH_ARENA_MB").map(String::as_str), Some("64"));
+        assert_eq!(env.get("LARP_MESH_EMU_MB").map(String::as_str), Some("4"));
+        assert_eq!(env.get("LARP_ALIAS_OVERLAP_LIMIT").map(String::as_str), Some("0"));
+        assert_eq!(env.get("LARP_POOL_PACK").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_STREAM_TOTAL_CAP").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_GEOMETRY_CHUNK_MB").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_COPY_SLAB_BUDGET").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_OWNED_SLAB_SLACK_MB").map(String::as_str), Some("8"));
+        assert_eq!(env.get("LARP_SHADOW_CARD_MAX_MB").map(String::as_str), Some("128"));
         assert_eq!(env.get("LARP_RESOLUTION").map(String::as_str), Some("1664x936"));
-        assert_eq!(env.get("LARP_CLZERO_PATCH").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_PAGER_BACKOFF").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_MT_DETILE").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_HEAPFEED_SHARDS").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_TEX_ARENA_SERIAL").map(String::as_str), Some("1"));
         assert_eq!(env.get("LARP_RESIDENCY_PRIORITY").map(String::as_str), Some("0"));
-        assert_eq!(env.get("LARP_TEXTURE_AT_CACHE").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_COPY_MEMO").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_QUERY_POOL").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_ASYNC_LOG").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_DSTORAGE_URGENT").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_GEOMETRY_TILE_HEAPS").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_SPARSE_PRESSURE_UNMAP").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_BIND_SPARE_TRIM").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_PAGER_YIELD_TIER").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_LAZY_SPARE_LIST").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_SCOPED_CARD_BARRIERS").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_DISABLE_ECOQOS").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_MIPS_DEFER_SENT").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_XMA_SIMD").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_DSP_SIMD").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_FSR_NATIVE_FULL").map(String::as_str), Some("1"));
-        assert!(!env.contains_key("LARP_COPY_SLAB_REUSE"));
-        assert!(!env.contains_key("LARP_COALESCE_MIXED_BARRIERS"));
-        assert!(!env.contains_key("LARP_PACK_COPIES"));
-        assert_eq!(env.get("LARP_MESH_EMU_COMPACT").map(String::as_str), Some("0"));
+        assert_eq!(env.get("LARP_RESIDENCY_IDLE_LOW").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_ALLOW_NO_RT").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_LAZY_PIPELINES").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_NO_HOLD").map(String::as_str), Some("1"));
         assert_eq!(env.get("LARP_XMEM_LAZY_PHYSICAL").map(String::as_str), Some("1"));
         assert_eq!(env.get("LARP_PERF_OVERLAY").map(String::as_str), Some("1"));
-        assert!(!env.contains_key("LARP_PRELOAD"));
 
-        // Verify sky light mode, no low-RAM flags, and preload flag.
+        // Verify fast ambient mode, no low-RAM/VRAM flags, and preload mode.
         let sky_opts = LaunchOptions {
             sky_light: true,
             vram_economy: false,
             ssd_read_cache: false,
             ssd_read_cache_gb: 3,
-            perf_overlay: false,
+            perf_overlay: true,
             low_ram_mode: false,
             skip_far_shadows: Some(true),
         };
         let sky_env = build_launch_env(ProfileId::Pascal6GbPlus, &sky_opts, &game, &install, true);
         assert!(!sky_env.contains_key("LARP_AMBIENT"));
-        assert_eq!(sky_env.get("LARP_AMBIENT_SKY").map(String::as_str), Some("1.0"));
-        assert_eq!(sky_env.get("LARP_AMBIENT_SCALE").map(String::as_str), Some("2"));
-        assert_eq!(sky_env.get("LARP_AMBIENT_AO_SAMPLES").map(String::as_str), Some("4"));
-        assert_eq!(sky_env.get("LARP_AMBIENT_EVERY").map(String::as_str), Some("4"));
-        assert!(!sky_env.contains_key("LARP_MESH_EMU_COMPACT"));
+        assert_eq!(sky_env.get("LARP_AMBIENT_AO_TAPS").map(String::as_str), Some("6"));
+        assert_eq!(sky_env.get("LARP_AMBIENT_FAST_RESOLVE").map(String::as_str), Some("1"));
+        assert_eq!(sky_env.get("LARP_AMBIENT_SPECULAR").map(String::as_str), Some("0"));
+        assert!(!sky_env.contains_key("LARP_MESH_ARENAS"));
         assert!(!sky_env.contains_key("LARP_TITLE_MEMORY"));
         assert!(!sky_env.contains_key("LARP_XMEM_LAZY_PHYSICAL"));
         assert!(!sky_env.contains_key("LARP_READ_CACHE_GB"));
-        assert!(!sky_env.contains_key("LARP_READ_CACHE_V2"));
+        assert!(!sky_env.contains_key("LARP_READ_CACHE_PACK"));
         assert!(!sky_env.contains_key("LARP_RESOLUTION"));
-        assert_eq!(sky_env.get("LARP_MESH_VS").map(String::as_str), Some("1"));
+        assert_eq!(sky_env.get("LARP_MESH_EMU_DEFER_PS_STORES").map(String::as_str), Some("1"));
         assert!(!sky_env.contains_key("LARP_PERF_OVERLAY"));
-        assert_eq!(sky_env.get("LARP_PRELOAD").map(String::as_str), Some("1"));
     }
 
     #[test]
@@ -1680,14 +1660,22 @@ mod tests {
             false,
         );
         assert_eq!(env.get("LARP_READ_CACHE_GB").map(String::as_str), Some("8"));
-        assert_eq!(env.get("LARP_READ_CACHE_V2").map(String::as_str), Some("1"));
-        assert_eq!(env.get("LARP_MESH_VS").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_READ_CACHE_PACK").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_READ_CACHE_RAM_MB").map(String::as_str), Some("256"));
+        assert_eq!(env.get("LARP_ALLOW_NO_RT").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_MESH_SCOPED_BARRIERS").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_MESH_ROOT_DELTA").map(String::as_str), Some("1"));
         assert_eq!(env.get("LARP_MESH_EMU_DEFER_PS_STORES").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_MESH_ARENAS").map(String::as_str), Some("2"));
+        assert_eq!(env.get("LARP_SHADOW_CARD_MAX_MB").map(String::as_str), Some("128"));
         assert_eq!(env.get("LARP_RESOLUTION").map(String::as_str), Some("1664x936"));
         assert_eq!(env.get("LARP_SKIP_SHADOW_MESH").map(String::as_str), Some("far"));
         assert_eq!(env.get("LARP_TITLE_MEMORY").map(String::as_str), Some("title"));
+        assert_eq!(env.get("LARP_XMEM_LAZY_PHYSICAL").map(String::as_str), Some("1"));
         assert_eq!(env.get("LARP_AMBIENT"), None);
-        assert_eq!(env.get("LARP_AMBIENT_SKY").map(String::as_str), Some("1.0"));
+        assert_eq!(env.get("LARP_AMBIENT_AO_TAPS").map(String::as_str), Some("6"));
+        assert_eq!(env.get("LARP_AMBIENT_FAST_RESOLVE").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_AMBIENT_SPECULAR").map(String::as_str), Some("0"));
 
         // Preferring lower latency caps 4x down to 2x.
         let low_lat = build_tailored_preset(&hw, None, None, None, true);
@@ -1734,7 +1722,9 @@ mod tests {
             false,
         );
         assert_eq!(env.get("LARP_SKIP_SHADOW_MESH").map(String::as_str), Some("far"));
-        assert_eq!(env.get("LARP_MESH_EMU_COMPACT").map(String::as_str), Some("0"));
+        assert_eq!(env.get("LARP_MESH_EMU_DEFER_PS_STORES").map(String::as_str), Some("1"));
+        assert_eq!(env.get("LARP_MESH_ARENAS").map(String::as_str), Some("2"));
+        assert!(!env.contains_key("LARP_RESOLUTION"));
         assert!(!env.contains_key("LARP_XMEM_LAZY_PHYSICAL"));
         assert!(!env.contains_key("LARP_TITLE_MEMORY"));
         assert!(!env.contains_key("LARP_READ_CACHE_GB"));

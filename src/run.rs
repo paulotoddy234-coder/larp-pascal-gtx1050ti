@@ -98,12 +98,31 @@ pub fn spawn_larp(
     );
 
     let mut cmd = Command::new(&larp_exe);
-    cmd.arg("run")
-        .arg(&game_exe)
-        .arg("--execute")
-        .arg("--console")
-        .arg("series-s")
-        .current_dir(&bin_dir)
+    match req.mode {
+        RunMode::Preload => {
+            cmd.arg("prepare-shaders")
+                .arg(&req.game_dir)
+                .arg("--console")
+                .arg("series-s")
+                .arg("--prepare-mode")
+                .arg("fast");
+        }
+        RunMode::Play => {
+            cmd.arg("run")
+                .arg(&game_exe)
+                .arg("--execute")
+                .arg("--console")
+                .arg("series-s");
+            if req.options.vram_economy {
+                let budget_mb = match req.profile {
+                    ProfileId::Pascal4Gb | ProfileId::AmdPolarisExperimental => 1500,
+                    _ => 2400,
+                };
+                cmd.arg("--stream-budget").arg(budget_mb.to_string());
+            }
+        }
+    }
+    cmd.current_dir(&bin_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 

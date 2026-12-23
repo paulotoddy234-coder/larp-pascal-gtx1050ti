@@ -1895,7 +1895,7 @@ impl LarpLauncherApp {
 
         screen_header(
             ui,
-            lang.tr("Pré-carga dos Shaders (LARP_PRELOAD=1)", "Shader Preload (LARP_PRELOAD=1)"),
+            lang.tr("Pré-carga dos Shaders (prepare-shaders)", "Shader Preload (prepare-shaders)"),
             lang.tr(
                 "Compila os shaders antecipadamente com o seu perfil para evitar travamentos pesados dentro do jogo.",
                 "Pre-compiles shaders with your profile settings to dramatically reduce in-game stutters.",
