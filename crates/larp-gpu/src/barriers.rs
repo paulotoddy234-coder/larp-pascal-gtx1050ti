@@ -1161,6 +1161,7 @@ impl Read {
             self.refused += 1;
             return;
         };
+        copy.note_drawn();
         // A texture of the layer's own (an object at a loaded handle,
         // `crate::resource::HostTexture::rest`): its uses move it.
         if copy.rest().is_some() {

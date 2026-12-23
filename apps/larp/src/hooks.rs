@@ -2004,7 +2004,7 @@ static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 
 #[repr(align(64))]
 struct BlockGate(std::sync::RwLock<()>);
 
-struct GlobalTableGate {
+pub(crate) struct GlobalTableGate {
     // A setter can bind other blocks and acquire several thin-list table
     // locks in arbitrary order. Only one outer rewrite may do that at once.
     writer: std::sync::Mutex<()>,
@@ -2015,10 +2015,12 @@ static GLOBAL_TABLE_GATE: GlobalTableGate = GlobalTableGate::new();
 thread_local! {
     /// Stripes this setter already holds exclusively, including its parents.
     static GLOBAL_TABLE_INSIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The block [`global_table_sets`] watches here, and its writes so far.
+    static GLOBAL_TABLE_SETS: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((usize::MAX, 0)) };
 }
 
 impl GlobalTableGate {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             writer: std::sync::Mutex::new(()),
             blocks: [const { BlockGate(std::sync::RwLock::new(())) }; 64],
@@ -2026,7 +2028,7 @@ impl GlobalTableGate {
     }
 
     #[inline]
-    fn bind<D, R>(
+    pub(crate) fn bind<D, R>(
         &self,
         index: usize,
         written: impl Fn() -> bool,
@@ -2062,6 +2064,10 @@ impl GlobalTableGate {
         }
         let exclusive = gate.write().unwrap_or_else(|e| e.into_inner());
         let drained = writer.as_ref().map(|_| drain());
+        let (watched, sets) = GLOBAL_TABLE_SETS.get();
+        if watched == index {
+            GLOBAL_TABLE_SETS.set((watched, sets + 1));
+        }
         GLOBAL_TABLE_INSIDE.set(inside | bit);
         let result = bind();
         GLOBAL_TABLE_INSIDE.set(inside);
@@ -2070,6 +2076,15 @@ impl GlobalTableGate {
         drop(writer);
         result
     }
+}
+
+/// Runs `run` and counts how often this thread wrote global block `index`'s
+/// table in it. For profiling. With only one bind function hooked, every
+/// bind counts.
+pub(crate) fn global_table_sets<R>(index: usize, run: impl FnOnce() -> R) -> (R, u32) {
+    let outer = GLOBAL_TABLE_SETS.replace((index, 0));
+    let result = run();
+    (result, GLOBAL_TABLE_SETS.replace(outer).1)
 }
 
 /// First bind rewrites the shared table. A concurrent rewrite can briefly

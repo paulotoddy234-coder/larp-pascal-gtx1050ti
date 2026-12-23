@@ -3563,7 +3563,7 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
-pub(crate) use tests::run_isolated;
+pub(crate) use tests::{run_isolated, run_isolated_with};
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -4464,7 +4464,7 @@ pub(super) mod tests {
         run_isolated_with(test, |_| {})
     }
 
-    fn run_isolated_with(test: &str, configure: impl FnOnce(&mut std::process::Command)) -> bool {
+    pub(crate) fn run_isolated_with(test: &str, configure: impl FnOnce(&mut std::process::Command)) -> bool {
         const CHILD: &str = "TEST_LARP_STAGE_ISOLATED";
         if std::env::var_os(CHILD).is_none() {
             use std::io::Read;

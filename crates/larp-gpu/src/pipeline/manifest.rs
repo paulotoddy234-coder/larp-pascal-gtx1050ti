@@ -103,6 +103,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_CARD_PRELUDE",
     "LARP_SAFECOPY_SSE2_CUTOFF",
     "LARP_DSTORAGE_STARVATION_GUARD",
+    "LARP_DESC_READ_YIELD",
     "LARP_OPUS_AVX2_SILK",
     "LARP_HOT_FLAGS_CACHE",
     "LARP_THIN_BOOST_CAP_STREAMING",
@@ -116,6 +117,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_POOL_PACK",
     "LARP_UHD_PACK",
     "LARP_PLACED_UNMAP_EVICT",
+    "LARP_PLACED_DROP_EVICT",
+    "LARP_RESIDENCY_IDLE_LOW",
     "LARP_EVIDENCE_TELEMETRY",
     "LARP_EVIDENCE_INVENTORY",
     "LARP_EVIDENCE_TEST_SOURCE_FALLBACK",
@@ -217,6 +220,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WEATHER_FIX",
     "LARP_RAIN_FIX",
     "LARP_VSYNC",
+    "LARP_SL_PRELOAD",
     "LARP_NO_TEARING",
     "LARP_PERF_OVERLAY",
     "LARP_OVERLAY_THEME",
@@ -386,6 +390,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SCRATCH_SPARE_MB",
     "LARP_SNAPSHOT_POOL_MB",
     "LARP_PIECES_UPLOAD_MB",
+    // Opt-in Pascal / 4 GB / 8 GB runtime knobs (mesh arena count/size,
+    // draw-time shadow-mesh skipping, lazy XMem physical commit).
+    "LARP_MESH_ARENAS",
+    "LARP_MESH_ARENA_MB",
+    "LARP_SKIP_SHADOW_MESH",
+    "LARP_XMEM_LAZY_PHYSICAL",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -1164,6 +1174,7 @@ mod tests {
             "LARP_DLSS_BIAS_MASK", "LARP_ALIAS_SHARE", "LARP_ALIAS_OWN", "LARP_ALIAS_WHOLE", "LARP_ALIAS_SHARE_MIN",
             "LARP_GUARD_RT_DISPATCH",
             "LARP_POOL_PACK", "LARP_UHD_PACK", "LARP_SWAP_BUFFERS", "LARP_BUFFER_SEQ_ISOLATE", "LARP_PLACED_UNMAP_EVICT",
+            "LARP_PLACED_DROP_EVICT", "LARP_RESIDENCY_IDLE_LOW", "LARP_DESC_READ_YIELD", "LARP_SL_PRELOAD",
             "LARP_THIN_STREAM_YIELD", "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
             "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
             "LARP_CAPTURE", "LARP_CAPTURE_FULLRES", "LARP_CAPTURE_WORLD", "LARP_CAPTURE_WORLD_EVERY",
@@ -1296,6 +1307,10 @@ mod tests {
             "LARP_SCRATCH_SPARE_MB",
             "LARP_SNAPSHOT_POOL_MB",
             "LARP_PIECES_UPLOAD_MB",
+            "LARP_MESH_ARENAS",
+            "LARP_MESH_ARENA_MB",
+            "LARP_SKIP_SHADOW_MESH",
+            "LARP_XMEM_LAZY_PHYSICAL",
         ] {
             assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))), "{key}_EXTRA");
             for spelling in [key.to_owned(), key.to_ascii_lowercase()] {

@@ -4658,6 +4658,14 @@ impl HeapPassGate {
         }
     }
 
+    // A pass can finish after the fast check. Read the owner before
+    // rechecking completion so a closer that sees the next owner also
+    // sees what its predecessor finished. Some(0) means no current owner.
+    fn pending_owner(&self, stamp: u64) -> Option<u64> {
+        let active = self.in_flight.load(Ordering::Acquire);
+        (self.completed.load(Ordering::Acquire) < stamp).then_some(active)
+    }
+
     fn turn(&self, stamp: u64, wait: bool) -> PassTurn<'_> {
         loop {
             if self.completed.load(Ordering::Acquire) >= stamp {
@@ -4678,7 +4686,9 @@ impl HeapPassGate {
                 self.in_flight.store(stamp, Ordering::Release);
                 return PassTurn::Run(PassRun { gate: self, stamp, finished: false, _lock: guard });
             }
-            let active = self.in_flight.load(Ordering::Acquire);
+            let Some(active) = self.pending_owner(stamp) else {
+                return PassTurn::Done;
+            };
             if active >= stamp {
                 // SAFETY: `in_flight` and `active` are live aligned 8-byte values.
                 unsafe {
@@ -4789,6 +4799,29 @@ mod heap_pass_tests {
             for wait in [false, true] {
                 assert!(matches!(gate.turn(stamp, wait), PassTurn::Done));
             }
+        }
+    }
+
+    #[test]
+    fn a_later_owner_only_delays_unfinished_stamps() {
+        for finish in [false, true] {
+            let gate = HeapPassGate::new();
+            let old = start(&gate, 7);
+            assert!(matches!(gate.turn(7, false), PassTurn::Owed));
+            assert_eq!(gate.pending_owner(7), Some(7));
+
+            // The closer paused after seeing the debt, before reading the owner.
+            if finish {
+                old.finish();
+            } else {
+                drop(old);
+            }
+            assert_eq!(gate.pending_owner(7), if finish { None } else { Some(0) });
+            let next = start(&gate, 8);
+            assert_eq!(gate.pending_owner(7), if finish { None } else { Some(8) });
+            assert_eq!(gate.pending_owner(8), Some(8));
+            next.finish();
+            assert_eq!(gate.pending_owner(7), None);
         }
     }
 
@@ -10156,7 +10189,7 @@ impl State {
             };
             let p = self.quad_pipeline(p);
             if p.mesh_emu.is_some() {
-                if self.is_shadow_mesh_pass() {
+                if self.is_shadow_mesh_pass(Some(x)) {
                     crate::mesh_emu::STAT_SHADOW_SKIP.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
@@ -10205,45 +10238,37 @@ impl State {
     }
 
     /// Optional performance knob (`LARP_SKIP_SHADOW_MESH`):
-    /// - 0 keeps shadow draws. Unset skips them only on Intel under Wine.
+    /// - `0` / `off` keeps shadow draws. Unset skips them only on Intel under Wine.
     /// - `1` / `all`: skip all emulated mesh passes into square depth-only shadow targets.
-    /// - `far` / `smart` (or `keep=N`): keep near cascades `0..N` (default `N=2`, i.e.
-    ///   character/vehicle/nearby shadows) and skip distant cascades `>= N`.
-    fn is_shadow_mesh_pass(&self) -> bool {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Policy {
-            KeepAll,
-            SkipAll,
-            KeepNear(u32),
-        }
-        static POLICY: std::sync::OnceLock<Policy> = std::sync::OnceLock::new();
+    /// - `far` / `near` / `smart` (or `keep=N` / `near=N`): keep near cascades `0..N`
+    ///   (default `N=2`, i.e. character/vehicle/nearby shadows) and skip distant
+    ///   cascades `>= N` (`0` skips all).
+    /// - `sun` / `sunonly` (or `sun=N`): keep only sun-atlas cascades `0..N`
+    ///   (default `N=2`, `0` skips all) and skip non-sun shadow targets.
+    /// - `smart3` (or `smart3=N`): keep non-sun cascades `0..3` (`0..=2`), keep
+    ///   sun-atlas cascades `0..2`, skip sun-atlas `> 2`, and on sun-atlas cascade `2`
+    ///   skip only direct draws with `<= N` groups (default `N=16`; `smart3=0` => `keep=3`).
+    fn is_shadow_mesh_pass(&self, direct_groups: Option<u32>) -> bool {
+        static POLICY: std::sync::OnceLock<ShadowMeshPolicy> = std::sync::OnceLock::new();
         let policy = *POLICY.get_or_init(|| {
             let Some(raw) = std::env::var("LARP_SKIP_SHADOW_MESH").ok() else {
-                return if crate::vendor::skip_shadow_mesh_default() { Policy::SkipAll } else { Policy::KeepAll };
+                return if crate::vendor::skip_shadow_mesh_default() {
+                    ShadowMeshPolicy::SkipAll
+                } else {
+                    ShadowMeshPolicy::KeepAll
+                };
             };
-            let v = raw.trim().to_ascii_lowercase();
-            match v.as_str() {
-                "" | "0" | "off" | "false" | "none" => Policy::KeepAll,
-                "1" | "all" | "true" | "on" => Policy::SkipAll,
-                "far" | "near" | "smart" => Policy::KeepNear(2),
-                _ => {
-                    if let Some(n) = v
-                        .strip_prefix("keep=")
-                        .or_else(|| v.strip_prefix("near="))
-                        .and_then(|s| s.parse::<u32>().ok())
-                    {
-                        if n == 0 {
-                            Policy::SkipAll
-                        } else {
-                            Policy::KeepNear(n)
-                        }
-                    } else {
-                        Policy::KeepAll
-                    }
-                }
+            let policy = ShadowMeshPolicy::parse(&raw);
+            if policy != ShadowMeshPolicy::KeepAll {
+                tracing::info!(
+                    raw = %raw,
+                    policy = %policy.label(),
+                    "LARP_SKIP_SHADOW_MESH active"
+                );
             }
+            policy
         });
-        if policy == Policy::KeepAll {
+        if policy == ShadowMeshPolicy::KeepAll {
             return false;
         }
         if !self.target_handles.iter().all(|&t| t == 0) || self.depth_handle == 0 {
@@ -10256,12 +10281,11 @@ impl State {
             return false;
         }
         let (tex_w, tex_h, first_slice) = self.depth_shadow_meta;
+        let sun_atlas = first_slice == 0
+            && (tex_w as f32 > vp.Width + 0.5 || tex_h as f32 > vp.Height + 0.5);
         let cascade_idx = if first_slice > 0 {
             first_slice
-        } else if tex_w > 0
-            && tex_h > 0
-            && (tex_w as f32 > vp.Width + 0.5 || tex_h as f32 > vp.Height + 0.5)
-        {
+        } else if sun_atlas && tex_w > 0 && tex_h > 0 {
             let cols = ((tex_w as f32 / vp.Width).round() as u32).max(1);
             let col = (vp.TopLeftX / vp.Width).round().max(0.0) as u32;
             let row = (vp.TopLeftY / vp.Height).round().max(0.0) as u32;
@@ -10269,11 +10293,7 @@ impl State {
         } else {
             0
         };
-        let skip = match policy {
-            Policy::KeepAll => false,
-            Policy::SkipAll => true,
-            Policy::KeepNear(keep) => cascade_idx >= keep,
-        };
+        let skip = should_skip_shadow_mesh(policy, sun_atlas, cascade_idx, direct_groups);
         // One-time diagnostic summary so we can verify exact cascade layout in logs.
         static DIAG_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !DIAG_DONE.load(Ordering::Relaxed) {
@@ -15412,7 +15432,7 @@ impl State {
         if kind == MESH && p.mesh_emu.is_some() {
             let p = self.quad_pipeline(p);
             if p.mesh_emu.is_some() {
-                if self.is_shadow_mesh_pass() {
+                if self.is_shadow_mesh_pass(None) {
                     crate::mesh_emu::STAT_SHADOW_SKIP.fetch_add(1, Ordering::Relaxed);
                     return true;
                 }
@@ -20344,5 +20364,194 @@ mod promoted_stage_cache_tests {
         sent.begin(false, (2, 0, 0, 0));
         assert_eq!(sent.valid[0], 0);
         assert_eq!(sent.slot_kind(false, 5), None);
+    }
+}
+
+const SMART3_DEFAULT_MIN_GROUPS: u32 = 16;
+
+/// Policy parsed from `LARP_SKIP_SHADOW_MESH` controlling which emulated mesh
+/// draws into depth-only square shadow targets are skipped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShadowMeshPolicy {
+    KeepAll,
+    SkipAll,
+    KeepNear(u32),
+    SunNear(u32),
+    SmartNear { keep: u32, min_groups: u32 },
+}
+
+impl ShadowMeshPolicy {
+    fn parse(raw: &str) -> Self {
+        let v = raw.trim().to_ascii_lowercase();
+        match v.as_str() {
+            "" | "0" | "off" | "false" | "none" => Self::KeepAll,
+            "1" | "all" | "true" | "on" => Self::SkipAll,
+            "far" | "near" | "smart" => Self::KeepNear(2),
+            "smart3" => Self::SmartNear {
+                keep: 2,
+                min_groups: SMART3_DEFAULT_MIN_GROUPS,
+            },
+            "sun" | "sunonly" => Self::SunNear(2),
+            _ => match v
+                .split_once('=')
+                .and_then(|(k, rest)| Some((k, rest.parse::<u32>().ok()?)))
+            {
+                Some(("keep" | "near", 0)) => Self::SkipAll,
+                Some(("keep" | "near", n)) => Self::KeepNear(n),
+                Some(("sun", 0)) => Self::SkipAll,
+                Some(("sun", n)) => Self::SunNear(n),
+                Some(("smart3", 0)) => Self::KeepNear(3),
+                Some(("smart3", n)) => Self::SmartNear {
+                    keep: 2,
+                    min_groups: n,
+                },
+                _ => Self::KeepAll,
+            },
+        }
+    }
+
+    fn label(&self) -> std::borrow::Cow<'static, str> {
+        match *self {
+            Self::KeepAll => std::borrow::Cow::Borrowed("keep_all"),
+            Self::SkipAll => std::borrow::Cow::Borrowed("skip_all"),
+            Self::KeepNear(n) => std::borrow::Cow::Owned(format!("keep_near({n})")),
+            Self::SunNear(n) => std::borrow::Cow::Owned(format!("sun_near({n})")),
+            Self::SmartNear { keep, min_groups } => std::borrow::Cow::Owned(format!(
+                "smart_near(keep={keep},min_groups={min_groups})"
+            )),
+        }
+    }
+}
+
+/// Evaluates whether an emulated shadow mesh pass should be skipped under `policy`.
+fn should_skip_shadow_mesh(
+    policy: ShadowMeshPolicy,
+    sun_atlas: bool,
+    cascade_idx: u32,
+    direct_groups: Option<u32>,
+) -> bool {
+    match policy {
+        ShadowMeshPolicy::KeepAll => false,
+        ShadowMeshPolicy::SkipAll => true,
+        ShadowMeshPolicy::KeepNear(keep) => cascade_idx >= keep,
+        ShadowMeshPolicy::SunNear(keep) => !(sun_atlas && cascade_idx < keep),
+        ShadowMeshPolicy::SmartNear { keep, min_groups } => {
+            if !sun_atlas {
+                cascade_idx > keep
+            } else if cascade_idx > keep {
+                true
+            } else if cascade_idx == keep {
+                direct_groups.is_some_and(|g| g <= min_groups)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod shadow_mesh_tests {
+    use super::{SMART3_DEFAULT_MIN_GROUPS, ShadowMeshPolicy, should_skip_shadow_mesh};
+
+    #[test]
+    fn shadow_mesh_policy_parse() {
+        for raw in ["", "0", "off", "FALSE", "none", "garbage", "keep=x", "smart3=bad"] {
+            assert_eq!(ShadowMeshPolicy::parse(raw), ShadowMeshPolicy::KeepAll, "raw={raw:?}");
+        }
+        for raw in ["1", "all", " true ", "on", "keep=0", "sun=0"] {
+            assert_eq!(ShadowMeshPolicy::parse(raw), ShadowMeshPolicy::SkipAll, "raw={raw:?}");
+        }
+        for raw in ["far", "near", "smart"] {
+            assert_eq!(ShadowMeshPolicy::parse(raw), ShadowMeshPolicy::KeepNear(2), "raw={raw:?}");
+        }
+        assert_eq!(ShadowMeshPolicy::parse("keep=1"), ShadowMeshPolicy::KeepNear(1));
+        assert_eq!(ShadowMeshPolicy::parse("near=3"), ShadowMeshPolicy::KeepNear(3));
+        assert_eq!(ShadowMeshPolicy::parse("smart3=0"), ShadowMeshPolicy::KeepNear(3));
+        assert_eq!(
+            ShadowMeshPolicy::parse("smart3"),
+            ShadowMeshPolicy::SmartNear {
+                keep: 2,
+                min_groups: SMART3_DEFAULT_MIN_GROUPS,
+            }
+        );
+        assert_eq!(
+            ShadowMeshPolicy::parse("SMART3=32"),
+            ShadowMeshPolicy::SmartNear {
+                keep: 2,
+                min_groups: 32,
+            }
+        );
+        for raw in ["sun", "SUNONLY"] {
+            assert_eq!(ShadowMeshPolicy::parse(raw), ShadowMeshPolicy::SunNear(2), "raw={raw:?}");
+        }
+        assert_eq!(ShadowMeshPolicy::parse("sun=3"), ShadowMeshPolicy::SunNear(3));
+
+        assert_eq!(ShadowMeshPolicy::KeepAll.label(), "keep_all");
+        assert_eq!(ShadowMeshPolicy::SkipAll.label(), "skip_all");
+        assert_eq!(ShadowMeshPolicy::KeepNear(2).label(), "keep_near(2)");
+        assert_eq!(ShadowMeshPolicy::SunNear(2).label(), "sun_near(2)");
+        assert_eq!(
+            ShadowMeshPolicy::SmartNear { keep: 2, min_groups: 16 }.label(),
+            "smart_near(keep=2,min_groups=16)"
+        );
+    }
+
+    #[test]
+    fn shadow_mesh_skip_decision() {
+        let sun = ShadowMeshPolicy::SunNear(2);
+        let smart3 = ShadowMeshPolicy::SmartNear {
+            keep: 2,
+            min_groups: 16,
+        };
+
+        for sun_atlas in [true, false] {
+            for cascade_idx in 0..=3 {
+                for direct_groups in [Some(4), Some(16), Some(17), Some(32), None] {
+                    assert!(!should_skip_shadow_mesh(
+                        ShadowMeshPolicy::KeepAll,
+                        sun_atlas,
+                        cascade_idx,
+                        direct_groups
+                    ));
+                    assert!(should_skip_shadow_mesh(
+                        ShadowMeshPolicy::SkipAll,
+                        sun_atlas,
+                        cascade_idx,
+                        direct_groups
+                    ));
+                    assert_eq!(
+                        should_skip_shadow_mesh(
+                            ShadowMeshPolicy::KeepNear(2),
+                            sun_atlas,
+                            cascade_idx,
+                            direct_groups
+                        ),
+                        cascade_idx >= 2
+                    );
+
+                    let expected_sun = !(sun_atlas && cascade_idx < 2);
+                    assert_eq!(
+                        should_skip_shadow_mesh(sun, sun_atlas, cascade_idx, direct_groups),
+                        expected_sun,
+                        "SunNear(2): sun_atlas={sun_atlas} cascade_idx={cascade_idx} direct_groups={direct_groups:?}"
+                    );
+
+                    let expected_smart3 = if !sun_atlas {
+                        cascade_idx > 2
+                    } else if cascade_idx > 2 {
+                        true
+                    } else if cascade_idx == 2 {
+                        matches!(direct_groups, Some(g) if g <= 16)
+                    } else {
+                        false
+                    };
+                    assert_eq!(
+                        should_skip_shadow_mesh(smart3, sun_atlas, cascade_idx, direct_groups),
+                        expected_smart3,
+                        "SmartNear: sun_atlas={sun_atlas} cascade_idx={cascade_idx} direct_groups={direct_groups:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -87,6 +87,30 @@ static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Bytes of physical pages allocated and not freed yet.
 static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+/// Parses `LARP_XMEM_LAZY_PHYSICAL` (OFF by default). When enabled, non-alias
+/// `XMemAllocatePhysicalPages` sections are created with `SEC_RESERVE` and
+/// committed page-by-page on first `XMemMapPhysicalPages` instead of charging
+/// the entire multi-GiB section to Windows commit upfront.
+fn parse_lazy_physical(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn lazy_physical_pages() -> bool {
+    static LAZY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LAZY.get_or_init(|| {
+        let on = parse_lazy_physical(std::env::var("LARP_XMEM_LAZY_PHYSICAL").ok().as_deref());
+        if on {
+            tracing::info!(
+                "physical pages: reserving sections on demand without upfront commit (LARP_XMEM_LAZY_PHYSICAL=1)"
+            );
+        }
+        on
+    })
+}
+
 /// The committed private bytes of `reservations`; a reservation found
 /// released is forgotten and counts nothing.
 fn committed_private(reservations: &mut BTreeMap<usize, usize>) -> Option<usize> {
@@ -518,7 +542,7 @@ pub extern "system" fn XMemVirtualAlloc(
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
     if kind & MEM_RESERVE_PLACEHOLDER != 0 {
-        physical().reservations.insert(at as usize, size);
+        physical().insert_reservation(at as usize, size);
     }
     at
 }
@@ -695,13 +719,16 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         return;
     }
     if attributes & ALLOC_32BIT != 0 {
-        // SAFETY: the 32-bit path allocates a whole virtual reservation.
-        let free = || unsafe { VirtualFree(address, 0, MEM_RELEASE) } != 0;
-        if tracking() {
-            release_reservation(address as usize, free);
-        } else {
-            free();
-        }
+        // Serialize release and removal with registration of a reused address.
+        physical().release_reservation(address as usize, || {
+            // SAFETY: the 32-bit path allocates a whole virtual reservation.
+            let free = || unsafe { VirtualFree(address, 0, MEM_RELEASE) } != 0;
+            if tracking() {
+                release_reservation(address as usize, free)
+            } else {
+                free()
+            }
+        });
         return;
     }
     // A plausible but altered header could select the wrong base. Only
@@ -909,6 +936,20 @@ struct Physical {
 #[derive(Default)]
 struct Placeholders(BTreeMap<usize, usize>);
 
+/// Remove whole stale entries from a map of disjoint half-open ranges.
+fn forget_overlaps(ranges: &mut BTreeMap<usize, usize>, base: usize, len: usize) {
+    let end = base + len;
+    if let Some((&at, &size)) = ranges.range(..base).next_back()
+        && at + size > base
+    {
+        ranges.remove(&at);
+    }
+    let inside: Vec<usize> = ranges.range(base..end).map(|(&at, _)| at).collect();
+    for at in inside {
+        ranges.remove(&at);
+    }
+}
+
 impl Placeholders {
     /// Whether `[base, base + len)` is known to be exactly one placeholder.
     fn exact(&self, base: usize, len: usize) -> bool {
@@ -927,16 +968,7 @@ impl Placeholders {
 
     /// Forgets the placeholders known to meet `[base, base + len)`.
     fn forget(&mut self, base: usize, len: usize) {
-        let end = base + len;
-        if let Some((&at, &size)) = self.0.range(..base).next_back()
-            && at + size > base
-        {
-            self.0.remove(&at);
-        }
-        let inside: Vec<usize> = self.0.range(base..end).map(|(&at, _)| at).collect();
-        for at in inside {
-            self.0.remove(&at);
-        }
+        forget_overlaps(&mut self.0, base, len);
     }
 
     /// `[base, base + len)` is now exactly one placeholder: a view of it
@@ -968,6 +1000,19 @@ impl Placeholders {
 }
 
 impl Physical {
+    // The title can release placeholders directly through VirtualFree. A new
+    // reservation is proof that any overlapping predecessor is stale.
+    fn insert_reservation(&mut self, base: usize, size: usize) {
+        forget_overlaps(&mut self.reservations, base, size);
+        self.reservations.insert(base, size);
+    }
+
+    fn release_reservation(&mut self, base: usize, release: impl FnOnce() -> bool) {
+        if release() {
+            self.reservations.remove(&base);
+        }
+    }
+
     /// Where `page` lives. A page gets its place in its section the first
     /// time it is asked for: `wanted` if that place is free, else the
     /// first free one. The title chooses which of an allocation's pages go
@@ -1027,15 +1072,29 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     // SAFETY: checked non-null.
     let n = unsafe { *count };
+    if allocate_physical_pages(flags, n, lazy_physical_pages(), pages) {
+        1
+    } else {
+        if n > 0 && n.checked_mul(PAGE).is_some() {
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+        }
+        0
+    }
+}
+
+fn allocate_physical_pages(flags: u64, n: usize, lazy_opt_in: bool, pages: *mut usize) -> bool {
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
-        return 0;
+        return false;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
+    // A pagefile-backed section of `size` bytes, committed whole by default.
+    // Under Wine it is a sparse file, free until touched; on Windows it is
     // charged to the commit limit at once, and the title asks for 6.1 GiB
     // at a time, which a busy host may not have (errors 1450, 1455): then a
     // reserved section, its pages committed when first mapped or written
-    // (`commit`).
+    // (`commit`). With `LARP_XMEM_LAZY_PHYSICAL=1` (`lazy_opt_in`), non-alias
+    // sections take that reserved commit-on-map path directly so unmapped
+    // physical pages consume zero host commit.
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -1050,9 +1109,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    let lazy = !pool && lazy_opt_in;
+    let mut handle = if pool || lazy { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
+    let whole = !pool && !lazy && !handle.is_null();
+    if !whole && !pool && !lazy {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -1064,12 +1124,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-        return 0;
+        return false;
     }
     tracing::debug!(
         n,
+        lazy,
+        whole,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages: allocated"
     );
@@ -1086,7 +1146,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(number) };
     }
-    1
+    true
 }
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
@@ -2211,6 +2271,89 @@ mod placeholder_tests {
 
     #[cfg(all(windows, target_arch = "x86_64"))]
     mod wine_sentinel;
+
+    #[test]
+    fn reused_reservation_prunes_both_edges_and_preserves_neighbors() {
+        let mut phys = Physical::default();
+        for (base, pages) in [(1, 1), (2, 3), (5, 1), (6, 3), (9, 1)] {
+            phys.insert_reservation(base * PAGE, pages * PAGE);
+        }
+        phys.insert_reservation(3 * PAGE, 5 * PAGE);
+        assert_eq!(phys.reservations.len(), 3);
+        assert_eq!(phys.wanted(PAGE), Some(0));
+        assert_eq!(phys.wanted(2 * PAGE), None);
+        assert_eq!(phys.wanted(7 * PAGE), Some(4));
+        assert_eq!(phys.wanted(8 * PAGE), None);
+        assert_eq!(phys.wanted(9 * PAGE), Some(0));
+        phys.insert_reservation(3 * PAGE, PAGE);
+        assert_eq!(phys.wanted(4 * PAGE), None);
+    }
+
+    #[test]
+    fn only_successful_release_removes_the_exact_reservation() {
+        let mut phys = Physical::default();
+        phys.insert_reservation(PAGE, 2 * PAGE);
+        phys.insert_reservation(3 * PAGE, PAGE);
+        phys.release_reservation(PAGE, || false);
+        assert_eq!(phys.wanted(2 * PAGE), Some(1));
+        phys.release_reservation(PAGE, || true);
+        assert_eq!(phys.wanted(PAGE), None);
+        assert_eq!(phys.wanted(3 * PAGE), Some(0));
+        phys.insert_reservation(PAGE, PAGE);
+        assert_eq!(phys.wanted(PAGE), Some(0));
+        assert_eq!(phys.wanted(2 * PAGE), None);
+    }
+
+    #[test]
+    fn lazy_physical_flag_defaults_off_and_accepts_truthy_values() {
+        for off in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("no"), Some("maybe")] {
+            assert!(!parse_lazy_physical(off), "{off:?}");
+        }
+        for on in [Some("1"), Some(" 1 "), Some("true"), Some("TRUE"), Some("yes"), Some("On")] {
+            assert!(parse_lazy_physical(on), "{on:?}");
+        }
+    }
+
+    /// With `LARP_XMEM_LAZY_PHYSICAL=1` (`lazy_opt_in = true`), non-alias
+    /// physical sections reserve without upfront commit and commit 64 KiB
+    /// pages on demand as they are mapped.
+    #[test]
+    fn lazy_physical_pages_commit_only_when_mapped() {
+        let mut pages = [0usize; 2];
+        assert!(allocate_physical_pages(0, 2, true, pages.as_mut_ptr()));
+        let section = {
+            let p = physical();
+            Arc::clone(&p.pages[&pages[0]].section)
+        };
+        // Neither page is committed until mapped.
+        assert_eq!(section.1[0].load(Ordering::Relaxed), 0);
+
+        let placeholder = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!placeholder.is_null());
+
+        // Map only the first page: exactly one 64 KiB page commits and is writable.
+        let mapped = XMemMapPhysicalPages(placeholder, 1, pages.as_ptr());
+        assert_eq!(mapped, placeholder);
+        assert_eq!(section.1[0].load(Ordering::Relaxed).count_ones(), 1);
+        // SAFETY: `placeholder` has one committed read-write 64 KiB page mapped.
+        unsafe {
+            mapped.cast::<u32>().write_volatile(0xCAFE_BABE);
+            assert_eq!(mapped.cast::<u32>().read_volatile(), 0xCAFE_BABE);
+        }
+
+        // Unmap and free both pages, then release the placeholder.
+        assert_eq!(XMemMapPhysicalPages(placeholder, 1, std::ptr::null()), placeholder);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        drop(section);
+        // SAFETY: releases our placeholder reservation.
+        assert_ne!(unsafe { VirtualFree(placeholder, 0, MEM_RELEASE) }, 0);
+    }
 
     /// A reservation of `PAGES` placeholder pages cut at `cuts` (pages from
     /// its start), with the placeholders `known` (start and length in

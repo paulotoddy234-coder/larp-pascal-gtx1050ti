@@ -161,6 +161,12 @@ static ASKED: AtomicU32 = AtomicU32::new(0);
 /// 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
+/// Settings are loaded before the gameplay device is created. Only Auto
+/// and DLSS can use Streamline for the initial frame generation request.
+pub(crate) fn dlss_asked_at_start() -> bool {
+    ASKED.load(Relaxed) != 0 && matches!(ASKED_GENERATOR.load(Relaxed), 0 | 1)
+}
+
 /// [`prepare`]'s findings by generator: the most frames it generates to one
 /// of the title's, or why it is not there.
 static OFFERED: [OnceLock<Result<u32, Refusal>>; 4] = [const { OnceLock::new() }; 4];

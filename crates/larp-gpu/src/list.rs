@@ -2042,6 +2042,7 @@ pub(crate) fn copy_into_block(
     let (Some(list), Some(copy)) = (recording_host(this), crate::resource::host_copy(resource)) else {
         return false;
     };
+    copy.note_drawn();
     let texture = &copy.texture;
     let layout = copy.rest().is_none().then(|| list.layout_of_now(&copy, subresource)).flatten();
     // The title's `gctx_copy_from_texture_memory_q` uses `CopyMemoryToMemoryX`

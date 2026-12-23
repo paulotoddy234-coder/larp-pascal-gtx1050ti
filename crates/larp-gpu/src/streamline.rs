@@ -333,6 +333,8 @@ unsafe impl Sync for Api {}
 /// What kept Streamline from being set up, for the advice in F10.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cause {
+    /// Installed, but this launch kept the native swap chain.
+    NotRequested,
     /// Its files are not in the folder.
     Files,
     /// `slIsFeatureSupported` refused DLSS-G with this result.
@@ -396,6 +398,26 @@ pub fn status() -> Option<String> {
 /// not tried in this run.
 pub(crate) fn refused() -> Option<Cause> {
     API.get()?.as_ref().err().map(|refused| refused.cause)
+}
+
+/// Explicit interposer requests must still take effect before swap-chain creation.
+pub(crate) fn preload_requested() -> bool {
+    std::env::var("LARP_SL_PRELOAD").as_deref().map(str::trim) == Ok("1")
+        || std::env::var_os("LARP_MFG_UNLOCKER").is_some_and(|p| !p.is_empty())
+        || (dlss_int8_wanted() && dlss_int8_fg())
+}
+
+pub(crate) fn skip_for_fg_off() {
+    // SR and RR can use the INT8 proxy independently of frame generation.
+    load_dlss_int8();
+    API.get_or_init(|| {
+        let installed = folder().is_some_and(|d| d.join("sl.interposer.dll").is_file());
+        Err(if installed {
+            Refused { cause: Cause::NotRequested, why: "skipped at startup (frame generation off)".into() }
+        } else {
+            Refused { cause: Cause::Files, why: "sl.interposer.dll not found".into() }
+        })
+    });
 }
 
 /// Sets Streamline up for `device`: right after the host device is made,

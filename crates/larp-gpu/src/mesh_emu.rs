@@ -2039,6 +2039,22 @@ fn mesh_ring_candidates(preferred: usize) -> impl Iterator<Item = usize> {
     [RING, 32, 16, 8].into_iter().filter(move |&count| count <= preferred)
 }
 
+/// Optional `LARP_MESH_ARENAS=<1..=6>` override: when valid, tries the
+/// requested arena count first, falling back to `preferred` if budget or
+/// allocation refuses it. Unset/invalid keeps `preferred` untouched.
+fn arena_count_candidates(raw: Option<&str>, preferred: &[usize]) -> Vec<usize> {
+    let custom = raw
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| (1..=ARENA_COUNT).contains(&v));
+    let mut counts = Vec::with_capacity(preferred.len() + usize::from(custom.is_some()));
+    for count in custom.into_iter().chain(preferred.iter().copied()) {
+        if !counts.contains(&count) {
+            counts.push(count);
+        }
+    }
+    counts
+}
+
 #[cfg(test)]
 fn mesh_pool_bytes(size: u64, compact_size: u64, slots: usize) -> u64 {
     (size.next_multiple_of(64 << 10) + compact_size.next_multiple_of(64 << 10) + (128 << 10))
@@ -2110,6 +2126,11 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         }
     }
 
+    let arena_counts = arena_count_candidates(
+        std::env::var("LARP_MESH_ARENAS").ok().as_deref(),
+        preferred_arenas,
+    );
+
     let custom_ring = std::env::var("LARP_MESH_EMU_RING").ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v > 0 && v <= RING);
@@ -2117,7 +2138,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
 
     let mut chosen_arenas = None;
     'arenas: for arena_size in arena_candidates {
-        for &arena_count in preferred_arenas {
+        for &arena_count in &arena_counts {
             if !arena_pool_allowed(arena_size, arena_count, compact_size, target_ring, memory) {
                 continue;
             }
@@ -2979,6 +3000,19 @@ mod tests {
         assert_eq!(mesh_pool_bytes(8 << 20, 64 << 10, 32), 262 << 20);
         assert_eq!(mesh_pool_bytes(8 << 20, 64 << 10, 64), 524 << 20);
         assert!(!mesh_pool_allowed(128 << 20, 64 << 10, 32, 0));
+    }
+
+    #[test]
+    fn arena_count_candidates_respect_valid_override_and_preserve_defaults() {
+        let preferred = &[4, 2];
+        for unset_or_invalid in [None, Some(""), Some("0"), Some("7"), Some("-1"), Some("abc")] {
+            assert_eq!(arena_count_candidates(unset_or_invalid, preferred), vec![4, 2], "{unset_or_invalid:?}");
+        }
+        assert_eq!(arena_count_candidates(Some("2"), preferred), vec![2, 4]);
+        assert_eq!(arena_count_candidates(Some(" 4 "), preferred), vec![4, 2]);
+        assert_eq!(arena_count_candidates(Some("1"), preferred), vec![1, 4, 2]);
+        assert_eq!(arena_count_candidates(Some("3"), preferred), vec![3, 4, 2]);
+        assert_eq!(arena_count_candidates(Some("6"), preferred), vec![6, 4, 2]);
     }
 
     #[test]
